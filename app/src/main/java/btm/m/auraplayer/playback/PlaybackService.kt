@@ -371,7 +371,7 @@ class PlaybackService : MediaSessionService() {
         }
         auraMix = AuraMixManager(
             player, app.auraMix, serviceScope,
-            allowed = { !transport.isRamping && !app.effects.usbExclusiveEnabled && sleepTimer?.end == null },
+            allowed = { !transport.isRamping && !app.effects.usbExclusiveEnabled && !app.auraSing.isAudioMixingActive && sleepTimer?.end == null },
             createDeck = { newDeck(false) },
             targetVolume = { transport.volume },
             promote = { old, next ->

@@ -27,12 +27,13 @@ internal class AuraMixManager(
     private val targetVolume: () -> Float,
 ) : Player.Listener {
     private data class Prepared(val deck: ExoPlayer, val from: Int, val to: Int, val revision: Long)
-    private data class Fade(val old: ExoPlayer, val length: Long, val start: Long)
+    private data class Fade(val old: ExoPlayer, val envelope: MixEnvelope)
     private var prepared: Prepared? = null
     private var fade: Fade? = null
     private var revision = 0L
     private var retryAfter = 0L
     private var closed = false
+    private var suppressTail = false
     private val job = scope.launch {
         primary.addListener(this@AuraMixManager)
         while (isActive && !closed) {
@@ -64,7 +65,8 @@ internal class AuraMixManager(
         fade?.let { mix ->
             val old = mix.old
             if (!old.isPlaying || old.playerError != null) return finish()
-            val fraction = (SystemClock.elapsedRealtime() - mix.start).toDouble() / mix.length
+            val left = old.duration.takeIf { it > 0L }?.minus(old.currentPosition) ?: Long.MAX_VALUE
+            val fraction = mix.envelope.advance(SystemClock.elapsedRealtime(), out.playbackParameters.speed, left)
             if (fraction >= 1.0) return finish()
             if (old.playbackParameters != out.playbackParameters) old.playbackParameters = out.playbackParameters
             val (down, up) = CrossfadeCurve.gains(fraction)
@@ -77,12 +79,17 @@ internal class AuraMixManager(
         val current = out.currentMediaItemIndex
         val duration = out.duration
         val remaining = duration - out.currentPosition
+        if (remaining > AuraMixTuning.PRELOAD_WINDOW_MS) suppressTail = false
         if (out.mediaItemCount < 2 || current == next || next !in 0 until out.mediaItemCount ||
             out.isCurrentMediaItemLive || !MixTiming.preload(duration, remaining)) {
             discard()
             return
         }
         val now = SystemClock.elapsedRealtime()
+        if (suppressTail) {
+            if (remaining <= MixTiming.window(cfg.autoCalculate, cfg.durationMs)) return
+            suppressTail = false
+        }
         if (now < retryAfter) return
         val ticket = prepared
         if (ticket == null) {
@@ -99,11 +106,14 @@ internal class AuraMixManager(
             return
         }
         val window = MixTiming.window(cfg.autoCalculate, cfg.durationMs)
-        if (remaining > window || into.playbackState != Player.STATE_READY || into.isCurrentMediaItemLive) return
+        if (remaining > window || into.playbackState != Player.STATE_READY || into.isCurrentMediaItemLive || into.isPlayingAd) return
+        val buffered = into.bufferedPosition - into.currentPosition
+        if (!MixTiming.readyForOverlap(buffered, remaining, into.duration)) return
         val speed = out.playbackParameters.speed
         val length = MixTiming.length(remaining, window, into.duration, speed)
         if (length == 0L) return
-        into.playbackParameters = out.playbackParameters
+        if (into.playbackParameters != out.playbackParameters) into.playbackParameters = out.playbackParameters
+        val startedAt = SystemClock.elapsedRealtime()
         into.play()
         if (!into.isPlaying) {
             discard()
@@ -122,7 +132,7 @@ internal class AuraMixManager(
         }
         prepared = null
         primary = into
-        fade = Fade(out, length, SystemClock.elapsedRealtime())
+        fade = Fade(out, MixEnvelope(length * speed.toDouble(), startedAt, speed))
         into.addListener(this)
         settings.setMixing(true)
         Log.i("AuraMix", "Promoted $current->$next remaining=$remaining fade=$length")
@@ -133,6 +143,7 @@ internal class AuraMixManager(
         val player = createDeck()
         prepared = Prepared(player, current, next, revision)
         player.volume = 0f
+        player.skipSilenceEnabled = out.skipSilenceEnabled
         player.repeatMode = out.repeatMode
         player.playbackParameters = out.playbackParameters
         player.setMediaItems(items, next, 0L)
@@ -178,16 +189,37 @@ internal class AuraMixManager(
 
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
         reset()
+        // A deliberate scrub into the last few seconds should audition that tail,
+        // not immediately jump to another song. An ordinary seek before the mix
+        // window still allows the next automatic transition.
+        val cfg = settings.state.value
+        suppressTail = reason == Player.DISCONTINUITY_REASON_SEEK &&
+            oldPosition.mediaItemIndex == newPosition.mediaItemIndex && primary.duration > 0L &&
+            primary.duration - newPosition.positionMs <= MixTiming.window(cfg.autoCalculate, cfg.durationMs)
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
             Log.d("AuraMix", "Seek index=${newPosition.mediaItemIndex} ms=${newPosition.positionMs}")
             retryAfter = SystemClock.elapsedRealtime() + 400L
         }
     }
     override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-        if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) reset()
+        if (reason != Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) return
+        // Radio and cloud queues append during a promotion. A new timeline invalidates
+        // the preload snapshot, not an audible fade. A change of the playing item
+        // is handled separately by onPositionDiscontinuity, including duplicate IDs.
+        revision++
+        discard()
     }
     override fun onRepeatModeChanged(repeatMode: Int) = reset()
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = reset()
+    override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+        val active = fade
+        if (active != null) {
+            active.envelope.advance(SystemClock.elapsedRealtime(), playbackParameters.speed, Long.MAX_VALUE)
+            active.old.playbackParameters = playbackParameters
+        } else {
+            prepared?.deck?.playbackParameters = playbackParameters
+        }
+    }
     override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) reset() }
     fun close() {
         closed = true

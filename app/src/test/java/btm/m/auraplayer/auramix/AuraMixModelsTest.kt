@@ -71,4 +71,22 @@ class AuraMixModelsTest {
             assertEquals(1.0, a * a + b * b, 1e-9)
         }
     }
+
+    @Test fun speedChangesAreContinuousAndTheFadeNeverRunsBackwards() {
+        val envelope = MixEnvelope(10000.0, 1000L, 1f)
+        assertEquals(0.0, envelope.advance(1000, 1f, 10000), 1e-8)
+        assertEquals(0.3, envelope.advance(4000, 2f, 7000), 1e-8)
+        assertEquals(0.5, envelope.advance(5000, 0.5f, 5000), 1e-8)
+        assertEquals(0.75, envelope.advance(6000, 0.5f, 2500), 1e-8)
+        assertEquals(0.75, envelope.advance(6000, 0.5f, 2700), 1e-8)
+        assertEquals(1.0, envelope.advance(11000, 0.5f, 0), 1e-8)
+    }
+
+    @Test fun sparseBufferWaitsForCoverageAndShortTracksAreBounded() {
+        assertTrue(!MixTiming.readyForOverlap(1499, 10000, 180000))
+        assertTrue(MixTiming.readyForOverlap(5000, 10000, 180000))
+        assertTrue(MixTiming.readyForOverlap(2800, 2800, -1))
+        assertTrue(MixTiming.readyForOverlap(1500, 10000, 3000))
+        assertTrue(!MixTiming.readyForOverlap(0, 500, -1))
+    }
 }

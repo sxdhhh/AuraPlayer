@@ -20,7 +20,35 @@ object AuraMixTuning {
     const val MIN_TRACK_MS = PRELOAD_WINDOW_MS
 }
 
+/** Keep the envelope continuous across speed changes. Measure media time in
+ * fractional milliseconds; a speed change affects only future ticks. */
+internal class MixEnvelope(private val spanMs: Double, startMs: Long, initialSpeed: Float) {
+    private var last = startMs
+    private var rate = initialSpeed.toDouble()
+    private var elapsedMedia = 0.0
+    private var lastGainPosition = 0.0
+
+    fun advance(nowMs: Long, speed: Float, oldRemainingMs: Long): Double {
+        elapsedMedia += (nowMs - last).coerceAtLeast(0L) * rate
+        last = maxOf(last, nowMs)
+        if (speed.isFinite() && speed > 0f) rate = speed.toDouble()
+        // Old decoder can be ahead after a delayed promotion. Never reverse the fade.
+        val byClock = elapsedMedia / spanMs
+        val byTail = 1.0 - oldRemainingMs.coerceAtLeast(0L) / spanMs
+        lastGainPosition = maxOf(lastGainPosition, byClock, byTail).coerceIn(0.0, 1.0)
+        return lastGainPosition
+    }
+}
+
 internal object MixTiming {
+    // STATE_READY can mean only a tiny network buffer. Prefer full overlap coverage;
+    // allow a later start when the downloaded head already covers the remaining tail.
+    fun readyForOverlap(available: Long, remaining: Long, nextDuration: Long): Boolean {
+        if (remaining <= 0L || available <= 0L) return false
+        val overlap = if (nextDuration > 0L) minOf(remaining, nextDuration / 2) else remaining
+        return overlap > 0L && available >= minOf(5000L, overlap)
+    }
+
     fun preload(duration: Long, remaining: Long) = duration >= AuraMixTuning.MIN_TRACK_MS &&
         remaining in 1L..AuraMixTuning.PRELOAD_WINDOW_MS
 

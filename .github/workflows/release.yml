@@ -55,13 +55,22 @@ jobs:
           echo "KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
       - name: Build Release APK (R8 minify + resource shrink)
         shell: bash
-        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+        env:
+          SIGN_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGN_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGN_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          export KEYSTORE_PASSWORD="${SIGN_PASS:-${KEYSTORE_PASSWORD:-}}"
+          export KEY_ALIAS="${SIGN_ALIAS:-${KEY_ALIAS:-}}"
+          export KEY_PASSWORD="${SIGN_KEY_PASS:-${KEY_PASSWORD:-}}"
+          ./gradlew --no-daemon --stacktrace :app:assembleRelease
       - name: Verify and stage APK
         shell: bash
         run: |
           set -eux
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
           VERSION=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK"
           mkdir -p dist
           cp "$APK" "dist/AuraPlayer-v${VERSION}-r8.apk"
           python3 - "dist/AuraPlayer-v${VERSION}-r8.apk" <<'PY'
@@ -90,4 +99,4 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 \
             && gh release upload "$TAG" dist/* --clobber \
             || gh release create "$TAG" dist/* --title "Aura Player v${VERSION} (R8)" \
-                 --notes "Aura Player ${VERSION} · R8 加固构建（minify + resource shrink）"
+                 --notes-file "RELEASE_NOTES_${VERSION}.md"

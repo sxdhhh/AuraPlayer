@@ -1236,7 +1236,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun seekFraction(songKey: String, fraction: Float) {
         val live = controller ?: return
-        if (!fraction.isFinite() || live.currentMediaItem?.mediaId != songKey || live.currentMediaItemIndex != queueIndex) return
+        if (!fraction.isFinite() || live.currentMediaItem?.let(::songFor)?.key != songKey || live.currentMediaItemIndex != queueIndex) return
         val length = live.duration.takeIf { it > 0L } ?: current?.duration?.takeIf { it > 0L } ?: return
         seekTo((fraction.coerceIn(0f, 1f).toDouble() * length).toLong())
     }
