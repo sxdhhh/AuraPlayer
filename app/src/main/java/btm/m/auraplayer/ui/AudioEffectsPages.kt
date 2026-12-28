@@ -689,9 +689,24 @@ private fun decimal(v: Double) = String.format(Locale.ROOT, "%.1f", v)
                     }
                     AnimatedVisibility(visible = !auraMix.autoCalculate, enter = fadeIn(tween(220)) + expandVertically(tween(220)), exit = fadeOut(tween(220)) + shrinkVertically(tween(220))) {
                         Box(Modifier.blur(blur.dp)) {
-                            SliderPreference(tr("audio_fade_duration", "音频淡入淡出时长"), state.fadeMs.toFloat(), 100f..3000f, "${state.fadeMs} ms", steps = 28, defaultValue = 600f) { value ->
-                                store.audio(ms = value.roundToInt())
-                                app.auraMix.update { current -> current.copy(durationMs = value.toLong(), enabled = state.fade) }
+                            // 与 HyPlayer 一致：交叉淡化渐入渐出时间 3..10 秒，步进 1 秒。
+                            val fadeSec = (auraMix.durationMs / 1000).toInt().coerceIn(3, 10)
+                            SliderPreference(
+                                title = tr("aura_mix_duration", "交叉淡化渐入渐出时间"),
+                                value = fadeSec.toFloat(),
+                                range = 3f..10f,
+                                valueText = "$fadeSec s",
+                                steps = 6,
+                                defaultValue = 3f,
+                            ) { value ->
+                                val ms = value.roundToInt() * 1000L
+                                app.auraMix.update { current ->
+                                    current.copy(
+                                        durationMs = ms,
+                                        enabled = state.fade,
+                                        mode = if (current.autoCalculate) btm.m.auraplayer.auramix.AuraMixMode.SMART else btm.m.auraplayer.auramix.AuraMixMode.TRADITIONAL,
+                                    )
+                                }
                             }
                         }
                     }

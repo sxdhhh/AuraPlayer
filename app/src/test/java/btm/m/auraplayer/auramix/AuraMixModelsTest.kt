@@ -9,9 +9,22 @@ class AuraMixModelsTest {
         AudioFeatures(duration, head, duration - tail, head, tail, -14.0, -1.0, confidence)
 
     @Test fun smartUsesContentBoundaries() {
-        val plan = TransitionPlanner.plan(AuraMixMode.SMART, 1200, feature(120000, tail = 400), feature(180000, head = 250))
+        val plan = TransitionPlanner.plan(AuraMixMode.SMART, 3000, feature(120000, tail = 400), feature(180000, head = 250))
         assertTrue(plan.enabled)
-        assertTrue(plan.overlapMs in 240..1200)
+        assertTrue(plan.overlapMs in 240..3000)
+    }
+
+    @Test fun durationIsClampedToHyPlayerWindow() {
+        // HyPlayer 的 CrossFadeTime 被 Math.Clamp 到 3..10 秒
+        assertEquals(3000, TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 500, null, null).overlapMs)
+        assertEquals(10000, TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 60_000, null, null).overlapMs)
+    }
+
+    @Test fun traditionalStartsAtConfiguredTail() {
+        val plan = TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 5000, feature(200000), feature(180000))
+        assertEquals(5000, plan.overlapMs)
+        assertEquals(195000, plan.fadeStartMs)
+        assertEquals(200000, plan.fadeEndMs)
     }
 
     @Test fun unknownOrShortTracksCut() {
@@ -21,7 +34,7 @@ class AuraMixModelsTest {
 
     @Test fun traditionalKeepsRequestedDuration() {
         val plan = TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 900, null, null)
-        assertEquals(900, plan.overlapMs)
+        assertEquals(3000, plan.overlapMs)
     }
 
     @Test fun equalPowerEndpointsAreStable() {

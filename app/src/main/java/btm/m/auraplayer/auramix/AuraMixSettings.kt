@@ -7,7 +7,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class AuraMixConfig(
     val enabled: Boolean = false,
     val mode: AuraMixMode = AuraMixMode.SMART,
-    val durationMs: Long = 600L,
+    /** 交叉淡化时长：与 HyPlayer 一致，Clamp 3s..10s，默认 3s。 */
+    val durationMs: Long = 3_000L,
     val autoCalculate: Boolean = true,
 )
 
@@ -30,7 +31,9 @@ class AuraMixSettings(context: Context) {
 
     fun update(change: (AuraMixConfig) -> AuraMixConfig) {
         val changed = change(mutable.value)
-        val next = changed.copy(durationMs = changed.durationMs.coerceIn(120, 12_000))
+        val next = changed.copy(
+            durationMs = changed.durationMs.coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS),
+        )
         mutable.value = next
         prefs.edit().putBoolean("enabled", next.enabled).putString("mode", next.mode.name)
             .putLong("duration", next.durationMs).putBoolean("auto", next.autoCalculate).apply()
@@ -41,7 +44,8 @@ class AuraMixSettings(context: Context) {
     private fun load() = AuraMixConfig(
         enabled = prefs.getBoolean("enabled", false),
         mode = runCatching { AuraMixMode.valueOf(prefs.getString("mode", AuraMixMode.SMART.name)!!) }.getOrDefault(AuraMixMode.SMART),
-        durationMs = prefs.getLong("duration", 600L).coerceIn(120, 12_000),
+        durationMs = prefs.getLong("duration", 3_000L)
+            .coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS),
         autoCalculate = prefs.getBoolean("auto", true),
     )
 }

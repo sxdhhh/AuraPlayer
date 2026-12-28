@@ -2682,7 +2682,18 @@ internal fun PlayerProgressSection(
             val actualQuality = model.streamInfo?.level?.let { level -> StreamQuality.entries.firstOrNull { it.level == level } }
             val usbStatus by model.app.effects.usbStatus.collectAsState()
             val usbExclusivePrefix = if (usbStatus is UsbExclusiveStatus.Active) "${tr("player_usb_exclusive_badge", "USB 独占")} · " else ""
-            if (appearance.showAudioInfo && song.cloud) {
+            val mixVisual by model.app.auraMix.visual.collectAsState()
+            val mixAccent = expressive?.primary ?: oneUi?.accentDeep ?: surfaceStyle.glowAccent ?: timeColor
+            val activeMix = mixVisual
+            if (activeMix != null) {
+                // 混音期间：把音质徽章换成 automix + 辉光进度
+                AuraMixBadge(
+                    progress = activeMix.progress,
+                    accent = mixAccent,
+                    isDark = if (expressive != null) expressive.dark else if (oneUi != null) oneUi.dark else surfaceStyle.isDark,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            } else if (appearance.showAudioInfo && song.cloud) {
                 val qualityItems = buildList {
                     if (model.qualityLoading) add(DropdownItem(tr("loading", "加载中…"), enabled = false))
                     if (model.qualityError) add(DropdownItem(tr("quality_retry", "获取音质失败，点击重试"), onClick = model::refreshQualities))

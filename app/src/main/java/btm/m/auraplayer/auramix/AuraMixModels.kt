@@ -8,6 +8,19 @@ import kotlin.math.PI
 /** The transition modes exposed by AuraMix. OFF preserves Media3's normal item transition. */
 enum class AuraMixMode { OFF, TRADITIONAL, SMART }
 
+/**
+ * 与 HyPlayer `CrossFadeTransition` 对齐的时间参数：
+ * - 预载窗 30s（`_preloadWindow = TimeSpan.FromSeconds(30)`）
+ * - 交叉淡化时长 Clamp(3s, 10s)（`PlaybackSettings.CrossFadeTime` + `CreateTransitionContext`）
+ */
+object AuraMixTuning {
+    const val PRELOAD_WINDOW_MS = 30_000L
+    const val MIN_FADE_MS = 3_000L
+    const val MAX_FADE_MS = 10_000L
+    /** 低于该时长的曲目不做衔接（HyPlayer 以 30s 为门槛，这里放宽到 5s 以覆盖短曲）。 */
+    const val MIN_TRACK_MS = 5_000L
+}
+
 data class AudioFeatures(
     val durationMs: Long,
     val contentStartMs: Long,
@@ -37,7 +50,7 @@ data class TransitionPlan(
     companion object { val CUT = TransitionPlan(TransitionStrategy.CUT, 0, 0, 0, "cut") }
 }
 
-/** Equal-power gains keep perceived loudness steadier than a linear ramp. */
+/** Equal-power gains keep perceived loudness steadier than a linear ramp (HyPlayer sin/cos). */
 object CrossfadeCurve {
     fun gains(progress: Double): Pair<Double, Double> {
         val p = progress.coerceIn(0.0, 1.0)
@@ -50,11 +63,15 @@ object CrossfadeCurve {
 object TransitionPlanner {
     fun plan(mode: AuraMixMode, configuredMs: Long, current: AudioFeatures?, next: AudioFeatures?): TransitionPlan {
         if (mode == AuraMixMode.OFF) return TransitionPlan.CUT
-        val configured = configuredMs.coerceIn(120L, 12_000L)
+        val configured = configuredMs.coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS)
         if (mode == AuraMixMode.TRADITIONAL) {
-            val start = (current?.durationMs?.minus(configured) ?: 0L).coerceAtLeast(0L)
-            return TransitionPlan(TransitionStrategy.CROSSFADE, configured, configured, configured, "traditional", start,
-                current?.durationMs, 0L)
+            // 与 HyPlayer 一致：固定使用配置时长，剩余时长到点即开始交叉淡化。
+            val duration = current?.durationMs ?: 0L
+            val overlap = if (duration > 0L) configured.coerceAtMost((duration - 500L).coerceAtLeast(0L)) else configured
+            if (overlap < 240L) return TransitionPlan.CUT
+            val fadeEnd = if (duration > 0L) duration else 0L
+            val fadeStart = if (duration > 0L) (duration - overlap).coerceAtLeast(0L) else 0L
+            return TransitionPlan(TransitionStrategy.CROSSFADE, overlap, overlap, overlap, "traditional", fadeStart, fadeEnd, 0L)
         }
         if (current == null || next == null || !current.analyzable || !next.analyzable) return TransitionPlan.CUT
         if (current.durationMs < 2_000 || next.durationMs < 1_500) return TransitionPlan.CUT
@@ -64,19 +81,17 @@ object TransitionPlanner {
         val availableCurrent = current.contentEndMs.coerceAtLeast(0L)
         val availableNext = (next.durationMs - next.contentStartMs).coerceAtLeast(0L)
         val silenceWindow = (current.trailingSilenceMs + next.leadingSilenceMs).coerceAtMost(3_200L)
-        val effectiveConfigured = max(configured, silenceWindow)
+        val effectiveConfigured = max(configured, silenceWindow).coerceAtMost(AuraMixTuning.MAX_FADE_MS)
         val overlap = min(effectiveConfigured, min(availableCurrent, availableNext))
         if (overlap < 240L) return TransitionPlan.CUT
-        val fadeOut = min(overlap, max(240L, overlap))
-        val fadeIn = min(overlap, max(240L, overlap))
         val fadeEnd = current.contentEndMs.coerceIn(0L, current.durationMs)
-        val fadeStart = (fadeEnd - fadeOut).coerceAtLeast(current.contentStartMs)
+        val fadeStart = (fadeEnd - overlap).coerceAtLeast(current.contentStartMs)
         val actualFade = (fadeEnd - fadeStart).coerceAtLeast(0L)
         if (actualFade < 240L) return TransitionPlan.CUT
         // The next decoder starts at the first active frame. Starting earlier would reintroduce
         // the detected head silence into the overlap and make the transition sound delayed.
         val nextStart = next.contentStartMs.coerceIn(0L, next.durationMs)
-        return TransitionPlan(TransitionStrategy.CROSSFADE, actualFade, actualFade, fadeIn,
+        return TransitionPlan(TransitionStrategy.CROSSFADE, actualFade, actualFade, actualFade,
             "content-boundaries", fadeStart, fadeEnd, nextStart)
     }
 }
