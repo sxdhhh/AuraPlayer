@@ -1234,7 +1234,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    fun seekTo(value: Long) { controller?.seekTo(value.coerceIn(0L, duration.coerceAtLeast(0))); position = value.coerceIn(0L, duration.coerceAtLeast(0)) }
+    fun seekTo(value: Long) {
+        val player = controller ?: return
+        val liveDuration = player.duration.takeIf { it > 0L } ?: duration
+        val clamped = value.coerceIn(0L, liveDuration.coerceAtLeast(0L))
+        player.seekTo(clamped)
+        position = clamped
+    }
     fun queueTo(index: Int) { controller?.let { if (index in 0 until it.mediaItemCount) { it.seekToDefaultPosition(index); it.play() } } }
     fun removeQueue(index: Int) { controller?.let { if (index in 0 until it.mediaItemCount) it.removeMediaItem(index) } }
     fun moveQueue(from: Int, to: Int) { controller?.let {

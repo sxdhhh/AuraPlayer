@@ -302,7 +302,7 @@ internal fun PlayerHost(model: AuraViewModel, backdrop: Backdrop, miniVisible: B
             activePlayingPath = amMotionFile?.absolutePath,
         )
     }
-    val amMotionPath = if (appearance.appleMusicAnimatedCover && mixVisual == null) {
+    val amMotionPath = if (appearance.appleMusicAnimatedCover) {
         amMotionFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
     } else {
         null
@@ -555,7 +555,7 @@ internal fun PlayerHost(model: AuraViewModel, backdrop: Backdrop, miniVisible: B
                         miniControlClearance = 110.dp - 50.dp * dock,
                         appearance = appearance, active = open && foreground && !shareActive, controlsUnobscured = !actionsBusy && !lyricMenuOpen && !shareActive,
                         spatialTilt = spatialTilt,
-                        mixVisual = mixVisual,
+                        mixVisual = null,
                         shareTransition = lyricShareTransition,
                         onExpand = { onOpenChange(true) }, onClose = { onOpenChange(false) },
                         swipeEnabled = open && !settlingSwipe && !lyricMenuOpen && !actionsBusy && !shareOpening,
@@ -790,7 +790,7 @@ private fun FullPlayer(model: AuraViewModel, progress: Float, expansion: State<F
             spatialTilt = if (spatialCoverRequested) spatialTilt.value else Offset.Zero,
             spatialCoverRequested = spatialCoverRequested,
             spatialCoverState = spatialCoverState,
-            mixVisual = mixVisual,
+            mixVisual = null,
             shareTransition = shareTransition,
             activeInk = activeInk,
             secondaryInk = secondaryInk,
@@ -833,7 +833,7 @@ private fun FullPlayer(model: AuraViewModel, progress: Float, expansion: State<F
             expressive = expressive,
             oneUi = oneUi,
             active = active,
-            mixVisual = mixVisual,
+            mixVisual = null,
             spatialCoverState = spatialCoverState,
             motionVideoPath = motionVideoPath,
             motionVideoAllowed = motionVideoAllowed,
@@ -852,7 +852,7 @@ private fun FullPlayer(model: AuraViewModel, progress: Float, expansion: State<F
                 backdrop = backdrop,
                 miuixBackdrop = miuixBackdrop,
                 menuTint = menuTint,
-                mixVisual = mixVisual,
+                mixVisual = null,
                 spatialCoverState = spatialCoverState,
                 spatialTilt = spatialTilt,
                 motionVideoPath = motionVideoPath,
@@ -917,7 +917,7 @@ private fun FullPlayer(model: AuraViewModel, progress: Float, expansion: State<F
             miuixBackdrop = miuixBackdrop,
             menuTint = menuTint,
             miniColor = miniColor,
-            mixVisual = mixVisual,
+            mixVisual = null,
             spatialCoverRequested = spatialCoverRequested,
             spatialCoverState = spatialCoverState,
             tiledChromeAlpha = tiledChromeVis.value,
@@ -1332,7 +1332,7 @@ private fun rememberFullPlayerMetrics(
         requestedSpatialTilt = requestedSpatialTilt,
         spatialCoverReady = spatialCoverState is SpatialCoverResolveState.Ready,
         effLyricsProgress = effLyricsProgress,
-        mixActive = mixVisual != null,
+        mixActive = false,
         shareActive = shareActive,
         shareP = shareP,
         shareChromeAlpha = shareChromeAlpha,
@@ -1498,7 +1498,7 @@ private fun FullPlayerArtworkLayer(
             animation = appearance.coverAnimation,
             animate = active && m.e > .99f && m.coverflowReveal < 0.5f,
             transitionKey = song.key,
-            mixVisual = mixVisual,
+            mixVisual = null,
             placeholderTint = m.activeInk.copy(alpha = .3f),
             spatialState = spatialCoverState,
             spatialActive = m.spatialCoverRendering && m.coverflowReveal < 0.5f,
@@ -1602,7 +1602,7 @@ private fun FullPlayerArtworkLayer(
             animate = active && m.e > .99f && m.coverflowSharedVis > 0.05f,
             transitionKey = song.key,
             slideDistancePx = portraitSlideDistancePx,
-            mixVisual = mixVisual,
+            mixVisual = null,
             placeholderTint = m.activeInk.copy(alpha = .3f),
             spatialState = spatialCoverState,
             spatialActive = m.spatialCoverRendering && m.coverflowSharedVis > 0.05f,
@@ -1678,7 +1678,7 @@ private fun FullPlayerCoverThemeStageLayer(
         menuTint = menuTint,
         activeInk = m.activeInk,
         secondaryInk = m.secondaryInk,
-        mixVisual = mixVisual,
+        mixVisual = null,
         spatialCoverState = spatialCoverState,
         spatialCoverRendering = stageSpatialCoverRendering,
         spatialTilt = spatialTilt,
@@ -2688,9 +2688,7 @@ internal fun PlayerProgressSection(
             if (activeMix != null) {
                 // 混音期间：把音质徽章换成 automix + 辉光进度
                 AuraMixBadge(
-                    progress = activeMix.progress,
                     accent = mixAccent,
-                    isDark = if (expressive != null) expressive.dark else if (oneUi != null) oneUi.dark else surfaceStyle.isDark,
                     modifier = Modifier.align(Alignment.Center),
                 )
             } else if (appearance.showAudioInfo && song.cloud) {

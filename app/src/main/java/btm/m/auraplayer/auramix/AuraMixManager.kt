@@ -57,6 +57,7 @@ class AuraMixManager(
     private var plannedPlan: TransitionPlan? = null
     private var secondary: ExoPlayer? = null
     private var secondaryPreparedFor: String? = null
+    private var internalHandoffTargetId: String? = null
 
     private data class ActiveTransition(
         val currentId: String,
@@ -115,7 +116,7 @@ class AuraMixManager(
             }
             // 预载：进入 30s 窗口就把旧曲尾段准备在第二路播放器里（HyPlayer 的 30s 预载窗）
             if (remaining <= AuraMixTuning.PRELOAD_WINDOW_MS + plan.overlapMs) {
-                prepareSecondary(current, plan)
+                prepareSecondary(next, plan)
             }
             val fadeStart = plan.fadeStartMs ?: (duration - plan.overlapMs)
             if (main.currentPosition >= fadeStart - 40L || remaining <= plan.overlapMs) {
@@ -203,10 +204,13 @@ class AuraMixManager(
         return secondary
     }
 
-    /** 把「当前曲的尾段」预载到第二路播放器，供起淡时立即出声。 */
+    /**
+     * 对齐 HyPlayer PrepareNextAsync：secondary 永远是下一首 incoming，静音预载并从
+     * contentStartMs 开始；主播放器继续持有当前曲，作为 outgoing。
+     */
     private fun prepareSecondary(item: MediaItem, plan: TransitionPlan) {
-        if (effects.usbExclusiveEnabled) return // USB 独占输出时走单播放器兜底，避免两路分到不同输出设备
-        val key = "${item.mediaId}:${plan.fadeStartMs}:${plan.overlapMs}"
+        if (effects.usbExclusiveEnabled) return
+        val key = "${item.mediaId}:${plan.nextStartMs}:${plan.overlapMs}"
         if (secondaryPreparedFor == key) return
         val player = ensureSecondary() ?: return
         runCatching {
@@ -214,11 +218,12 @@ class AuraMixManager(
             player.setMediaSource(sourceFactory.createMediaSource(item))
             player.prepare()
             player.volume = 0f
-            player.seekTo((plan.fadeStartMs ?: 0L).coerceAtLeast(0L))
+            player.seekTo(plan.nextStartMs.coerceAtLeast(0L))
+        }.onFailure {
+            releaseSecondary()
         }
-        secondaryPreparedFor = key
+        if (secondary != null) secondaryPreparedFor = key
     }
-
     private suspend fun runTransition(
         plan: TransitionPlan,
         current: MediaItem,
@@ -226,12 +231,15 @@ class AuraMixManager(
         nextIndex: Int,
     ) {
         if (transition != null) return
-        val base = main.volume.coerceIn(0f, 1f)
-        val active = ActiveTransition(current.mediaId, next.mediaId, plan, base, nextIndex)
-        val outgoing = if (effects.usbExclusiveEnabled) null else secondary?.takeIf { !it.isReleased }
-        transition = active
-        settings.publishVisual(
-            AuraMixVisualTransition(
+        if (main.currentMediaItem?.mediaId != current.mediaId) return
+
+        val incoming = if (effects.usbExclusiveEnabled) null else secondary?.takeIf { !it.isReleased }
+        if (incoming == null) {
+            val fallback = ActiveTransition(
+                current.mediaId, next.mediaId, plan, main.volume.coerceIn(0f, 1f), nextIndex,
+            )
+            transition = fallback
+            settings.publishVisual(AuraMixVisualTransition(
                 current.mediaMetadata.artworkUri?.toString().orEmpty(),
                 current.mediaMetadata.title?.toString().orEmpty(),
                 current.mediaMetadata.artist?.toString().orEmpty(),
@@ -239,44 +247,70 @@ class AuraMixManager(
                 next.mediaMetadata.title?.toString().orEmpty(),
                 next.mediaMetadata.artist?.toString().orEmpty(),
                 0f,
-            ),
-        )
+            ))
+            runSimpleFade(fallback)
+            return
+        }
+
+        val base = main.volume.coerceIn(0f, 1f)
+        val active = ActiveTransition(current.mediaId, next.mediaId, plan, base, nextIndex)
+        transition = active
+        settings.publishVisual(AuraMixVisualTransition(
+            current.mediaMetadata.artworkUri?.toString().orEmpty(),
+            current.mediaMetadata.title?.toString().orEmpty(),
+            current.mediaMetadata.artist?.toString().orEmpty(),
+            next.mediaMetadata.artworkUri?.toString().orEmpty(),
+            next.mediaMetadata.title?.toString().orEmpty(),
+            next.mediaMetadata.artist?.toString().orEmpty(),
+            0f,
+        ))
+
         try {
-            if (outgoing == null) {
-                runSimpleFade(active)
-                return
-            }
-            // HyPlayer 的 Promote：incoming（主播放器切到下一首）立刻成为当前曲，
-            // outgoing（第二路）继续把旧曲尾段播完并按 cos 收音量。
-            outgoing.volume = 0f
-            outgoing.play()
-            main.seekTo(nextIndex, plan.nextStartMs.coerceAtLeast(0L))
-            if (!main.playWhenReady) main.play()
-            main.volume = 0f
+            // HyPlayer: incoming 先 Play/Promote，outgoing 继续播放。这里不能先 seek 主播放器，
+            // 否则会变成“主播放器跳新歌 + secondary 播旧歌”的反向混音。
+            incoming.volume = 0f
+            incoming.seekTo(plan.nextStartMs.coerceAtLeast(0L))
+            incoming.play()
+            main.volume = base
+
             val startedAt = SystemClock.elapsedRealtime()
             val totalMs = plan.overlapMs.coerceAtLeast(1L)
-            while (transition === active) {
-                if (!main.playWhenReady) break
-                val progress = ((SystemClock.elapsedRealtime() - startedAt).toDouble() / totalMs).coerceIn(0.0, 1.0)
+            while (transition === active
+                && main.playWhenReady
+                && main.currentMediaItem?.mediaId == current.mediaId
+            ) {
+                val progress = ((SystemClock.elapsedRealtime() - startedAt).toDouble() / totalMs)
+                    .coerceIn(0.0, 1.0)
                 val angle = progress * PI / 2.0
-                main.volume = (base * sin(angle)).toFloat().coerceIn(0f, 1f)
-                if (!outgoing.isReleased) {
-                    outgoing.volume = (base * cos(angle)).toFloat().coerceIn(0f, 1f)
+                // outgoing = 当前主播放器，incoming = 预载的下一首 secondary
+                main.volume = (base * cos(angle)).toFloat().coerceIn(0f, 1f)
+                if (!incoming.isReleased) {
+                    incoming.volume = (base * sin(angle)).toFloat().coerceIn(0f, 1f)
                 }
                 settings.publishVisual(settings.visual.value?.copy(progress = progress.toFloat()))
                 if (progress >= 1.0) break
                 delay(16)
             }
+
+            if (transition === active && main.playWhenReady) {
+                // incoming 已经是真实播放中的下一首；取它的实际位置，主队列切到同一位置，
+                // 这一步对应 HyPlayer Promote 后的主音轨晋升，避免从头重播或跳回旧位置。
+                val incomingPosition = incoming.currentPosition
+                    .takeIf { it >= plan.nextStartMs }
+                    ?: plan.nextStartMs
+                internalHandoffTargetId = active.nextId
+                main.seekTo(nextIndex, incomingPosition.coerceAtLeast(0L))
+                main.play()
+                main.volume = base
+            }
             completeFade(active)
         } catch (ce: CancellationException) {
             completeFade(active)
             throw ce
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
+        } catch (_: Throwable) {
             completeFade(active)
         }
     }
-
     /** 回退路径（USB 独占或第二路创建失败）：先按 cos 把主播放器淡出，再切下一首并回满音量。 */
     private suspend fun runSimpleFade(active: ActiveTransition) {
         val startedAt = SystemClock.elapsedRealtime()
@@ -292,14 +326,19 @@ class AuraMixManager(
         }
         if (transition === active && main.playWhenReady) {
             val index = main.nextMediaItemIndex
-            if (index != C.INDEX_UNSET) main.seekTo(index, active.plan.nextStartMs.coerceAtLeast(0L))
+            if (index != C.INDEX_UNSET) {
+                internalHandoffTargetId = active.nextId
+                main.seekTo(index, active.plan.nextStartMs.coerceAtLeast(0L))
+            }
         }
         completeFade(active)
     }
 
     private fun completeFade(active: ActiveTransition) {
         val wasCurrent = transition === active
-        if (wasCurrent) { transition = null }
+        if (wasCurrent) {
+            transition = null
+        }
         if (!main.isReleased) main.volume = active.baseVolume.coerceIn(0f, 1f)
         releaseSecondary()
         if (wasCurrent) {
@@ -325,8 +364,27 @@ class AuraMixManager(
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         val active = transition ?: return
-        if (mediaItem?.mediaId == active.nextId) return // 起淡时自己切到 incoming，不是外部切歌
+        if (internalHandoffTargetId == active.nextId && mediaItem?.mediaId == active.nextId) { internalHandoffTargetId = null; return }
         completeFade(active)
+        plannedKey = null
+        plannedPlan = null
+    }
+
+    override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+    ) {
+        if (internalHandoffTargetId != null) {
+            if (main.currentMediaItem?.mediaId == internalHandoffTargetId) return
+            // 目标曲目还未成为主播放器时发生了用户 seek/队列操作，不能吞掉它。
+            internalHandoffTargetId = null
+        }
+        if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+            completeFadeNow()
+            plannedKey = null
+            plannedPlan = null
+        }
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -336,7 +394,6 @@ class AuraMixManager(
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         if (!playWhenReady) completeFadeNow()
     }
-
     fun close() {
         watcher?.cancel()
         watcher = null
