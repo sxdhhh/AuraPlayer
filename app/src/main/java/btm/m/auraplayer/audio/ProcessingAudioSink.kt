@@ -11,13 +11,13 @@ import java.nio.ByteBuffer
 @UnstableApi
 internal class ProcessingAudioSink(
     sink: AudioSink,
-    private val isPrimary: () -> Boolean = { true },
     private val waveform: OutputWaveform? = null,
     private val auraSing: AuraSingEngine? = null,
     smartStyle: () -> SoundStyle? = { null },
     trackGeneration: () -> Long = { 0L },
     onSmartConfig: (DspConfig) -> Unit = {},
     antiClipping: () -> Boolean = { false },
+    private val isPrimary: () -> Boolean = { true },
     config: () -> DspConfig,
 ) : ForwardingAudioSink(sink) {
     // Process before DefaultAudioSink's format conversion, so 24/32-bit sources are not
