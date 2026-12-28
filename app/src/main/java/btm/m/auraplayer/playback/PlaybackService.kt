@@ -79,7 +79,7 @@ class PlaybackService : MediaSessionService() {
     private var sessionLyricsGeneration = 0L
     private var bluetoothLyrics: BluetoothLyrics? = null
     private var lastAppliedLyricsButtonActive: Boolean? = null
-    private var playerInstance: ExoPlayer? = null
+    @Volatile private var playerInstance: ExoPlayer? = null
     private var transportInstance: btm.m.auraplayer.audio.FadingPlayer? = null
     private var usbAudioSink: btm.m.auraplayer.audio.usb.UsbExclusiveAudioSink? = null
     private var usbReceiver: BroadcastReceiver? = null
@@ -209,39 +209,46 @@ class PlaybackService : MediaSessionService() {
             }
         }
         val source = DefaultDataSource.Factory(this, cloudSource)
-        val mediaSourceFactory = DefaultMediaSourceFactory(source, AuraExtractorsFactory())
-        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
-            .setBackBuffer(0, false)
-            .build()
-        val renderersFactory = btm.m.auraplayer.audio.EffectsRenderersFactory(
-            context = this,
-            store = app.effects,
-            auraSing = app.auraSing,
-            onUsbSinkCreated = { usbAudioSink = it },
-        )
-        val player = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(loadControl)
-            .build().apply {
-            setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), !app.effects.state.value.alwaysPlay)
-            setHandleAudioBecomingNoisy(true)
-            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
-            setPlaybackSpeed(PlaybackPreferences(this@PlaybackService).speed)
+        var pendingSink: btm.m.auraplayer.audio.usb.UsbExclusiveAudioSink? = null
+        fun newDeck(first: Boolean): ExoPlayer {
+            var owner: ExoPlayer? = null
+            val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
+                .setBackBuffer(0, false)
+                .build()
+            val renderersFactory = btm.m.auraplayer.audio.EffectsRenderersFactory(
+                context = this,
+                store = app.effects,
+                auraSing = app.auraSing,
+                isPrimary = { owner != null && playerInstance === owner },
+                onUsbSinkCreated = { if (first) usbAudioSink = it else pendingSink = it },
+            )
+            return ExoPlayer.Builder(this, renderersFactory)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(source, AuraExtractorsFactory()))
+                .setLoadControl(loadControl)
+                .build().apply {
+                owner = this
+                setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), first && !app.effects.state.value.alwaysPlay)
+                setHandleAudioBecomingNoisy(first)
+                repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+                setPlaybackSpeed(PlaybackPreferences(this@PlaybackService).speed)
+            }
         }
+        var player = newDeck(true)
+        playerInstance = player
         restoreState(player)
         app.effects.notifyTrackChanged(trackKey(player.currentMediaItem))
         notifyAuraSingTrack(app, player)
-        player.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+        val analytics = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
             override fun onAudioSessionIdChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, audioSessionId: Int) {
                 app.effects.audioSessionId = audioSessionId
             }
-        })
+        }
+        player.addAnalyticsListener(analytics)
         player.repeatMode = state.getInt("repeatMode", androidx.media3.common.Player.REPEAT_MODE_ALL)
             .coerceIn(androidx.media3.common.Player.REPEAT_MODE_OFF, androidx.media3.common.Player.REPEAT_MODE_ALL)
         player.shuffleModeEnabled = state.getBoolean("shuffle", false)
         sleepTimer = PlaybackSleepTimer(player)
-        auraMix = AuraMixManager(this, player, mediaSourceFactory, app.effects, app.auraMix, serviceScope)
         val scrobbleTracker = NeteaseScrobbleTracker(app).also {
             neteaseScrobble = it
             it.syncInitial(player)
@@ -250,7 +257,7 @@ class PlaybackService : MediaSessionService() {
             listeningProfile = it
             it.syncInitial(player)
         }
-        player.addListener(object : androidx.media3.common.Player.Listener {
+        val playbackListener = object : androidx.media3.common.Player.Listener {
             override fun onPositionDiscontinuity(
                 oldPosition: androidx.media3.common.Player.PositionInfo,
                 newPosition: androidx.media3.common.Player.PositionInfo,
@@ -303,13 +310,16 @@ class PlaybackService : MediaSessionService() {
                     app.hyperIslandLyricsController.notifyPlaybackChanged()
                 }
             }
-        })
+        }
+        player.addListener(playbackListener)
         val activity = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java)
             .setAction(MainActivity.ACTION_MEDIA_PLAYER)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val transport = btm.m.auraplayer.audio.FadingPlayer(player, app.effects, serviceScope)
-        playerInstance = player
+        fun wrap(deck: ExoPlayer, volume: Float) = btm.m.auraplayer.audio.FadingPlayer(
+            deck, app.effects, serviceScope, volume, beforePause = { auraMix?.reset() },
+        )
+        var transport = wrap(player, player.volume)
         transportInstance = transport
         val bitmapLoader = CacheBitmapLoader(AuraMediaBitmapLoader(this, DataSourceBitmapLoader(this)))
         val initialLyricsActive = app.floatingLyricsController.isEffectivelyActive()
@@ -354,11 +364,65 @@ class PlaybackService : MediaSessionService() {
         val audioManager = getSystemService(AudioManager::class.java)
         bluetoothLyrics = audioManager?.let {
             BluetoothLyrics(
-                player, sessionPlayer, it, serviceScope,
+                sessionPlayer, sessionPlayer, it, serviceScope,
                 isEnabled = { playbackPreferences.bluetoothLyricsEnabled },
                 isUsbExclusiveActive = { app.effects.isUsbExclusiveActive },
             )
         }
+        auraMix = AuraMixManager(
+            player, app.auraMix, serviceScope,
+            allowed = { !transport.isRamping && !app.effects.usbExclusiveEnabled && sleepTimer?.end == null },
+            createDeck = { newDeck(false) },
+            targetVolume = { transport.volume },
+            promote = { old, next ->
+                check(old === player && old === playerInstance)
+                val replacement = wrap(next, transport.volume)
+                val focus = !app.effects.state.value.alwaysPlay
+                old.removeListener(playbackListener)
+                old.removeAnalyticsListener(analytics)
+                sleepTimer?.let { old.removeListener(it) }
+                try {
+                    old.setHandleAudioBecomingNoisy(false)
+                    old.setAudioAttributes(old.audioAttributes, false)
+                    next.setAudioAttributes(next.audioAttributes, focus)
+                    next.setHandleAudioBecomingNoisy(true)
+                    check(next.isPlaying)
+                    sessionPlayer.promote(replacement)
+                } catch (error: Exception) {
+                    next.setAudioAttributes(next.audioAttributes, false)
+                    old.setAudioAttributes(old.audioAttributes, focus)
+                    old.setHandleAudioBecomingNoisy(true)
+                    old.addListener(playbackListener)
+                    old.addAnalyticsListener(analytics)
+                    sleepTimer?.let { old.addListener(it) }
+                    throw error
+                }
+                transport.retire()
+                player = next
+                playerInstance = next
+                transport = replacement
+                transportInstance = replacement
+                usbAudioSink = pendingSink
+                pendingSink = null
+                sleepTimer = PlaybackSleepTimer(next)
+                next.addListener(playbackListener)
+                next.addAnalyticsListener(analytics)
+                runCatching {
+                    app.effects.audioSessionId = next.audioSessionId
+                    scrobbleTracker.onAutoTransition(next)
+                    profileTracker.onAutoTransition(next)
+                    app.effects.notifyTrackChanged(trackKey(next.currentMediaItem))
+                    notifyAuraSingTrack(app, next)
+                    updateSessionLyrics(next)
+                    saveState(next)
+                    WidgetUpdateCoordinator.requestUpdate(this@PlaybackService)
+                    app.cutoutRingController.notifyPlaybackChanged()
+                    app.floatingLyricsController.notifyPlaybackChanged()
+                    app.hyperIslandLyricsController.notifyPlaybackChanged()
+                }.onFailure { android.util.Log.w("AuraMix", "Refresh after promotion", it) }
+                Unit
+            },
+        )
         updateSessionLyrics(player)
         app.floatingLyricsController.notifyPlaybackChanged()
         app.hyperIslandLyricsController.notifyPlaybackChanged()
@@ -452,6 +516,7 @@ class PlaybackService : MediaSessionService() {
                 }
                 if (settings.usbExclusive != previousUsbExclusive) {
                     previousUsbExclusive = settings.usbExclusive
+                    if (settings.usbExclusive) auraMix?.reset()
                     usbAudioSink?.onExclusiveToggled(settings.usbExclusive)
                 }
                 if (settings.usbBufferMs != previousUsbBufferMs || settings.usbLockFixedFormat != previousUsbLockFixed) {

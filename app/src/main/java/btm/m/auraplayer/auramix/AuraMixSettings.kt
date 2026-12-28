@@ -26,8 +26,9 @@ class AuraMixSettings(context: Context) {
     private val prefs = context.getSharedPreferences("aura.mix.v1", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(load())
     val state = mutable.asStateFlow()
-    private val visualMutable = MutableStateFlow<AuraMixVisualTransition?>(null)
-    val visual = visualMutable.asStateFlow()
+    private val active = MutableStateFlow(false)
+    val mixing = active.asStateFlow()
+    internal fun setMixing(value: Boolean) { active.value = value }
 
     fun update(change: (AuraMixConfig) -> AuraMixConfig) {
         val changed = change(mutable.value)
@@ -39,7 +40,6 @@ class AuraMixSettings(context: Context) {
             .putLong("duration", next.durationMs).putBoolean("auto", next.autoCalculate).apply()
     }
 
-    fun publishVisual(value: AuraMixVisualTransition?) { visualMutable.value = value }
 
     private fun load() = AuraMixConfig(
         enabled = prefs.getBoolean("enabled", false),

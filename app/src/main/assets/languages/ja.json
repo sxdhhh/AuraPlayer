@@ -115,7 +115,7 @@
     "audition_failed": "このオーディオファイルを試聴できません",
     "audition_song": "試聴",
     "aura_mix_auto": "つなぎ時間を自動計算",
-    "aura_mix_auto_summary": "曲の冒頭・末尾と音量の変化からフェードを自動調整",
+    "aura_mix_auto_summary": "残り 30 秒で次の曲を準備し、残り約 10 秒でクロスフェードを開始",
     "aura_sing_cache_count_summary": "%d 曲の分離キャッシュ · %s",
     "aura_sing_cache_empty": "伴奏・ボーカル分離キャッシュはまだありません。再生画面で Aura Sing を有効にすると分離されたトラックがローカルに保存されます。",
     "aura_sing_cache_empty_summary": "分離済みトラックキャッシュはありません",

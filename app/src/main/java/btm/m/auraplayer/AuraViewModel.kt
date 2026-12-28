@@ -1234,12 +1234,20 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+    fun seekFraction(songKey: String, fraction: Float) {
+        val live = controller ?: return
+        if (!fraction.isFinite() || live.currentMediaItem?.mediaId != songKey || live.currentMediaItemIndex != queueIndex) return
+        val length = live.duration.takeIf { it > 0L } ?: current?.duration?.takeIf { it > 0L } ?: return
+        seekTo((fraction.coerceIn(0f, 1f).toDouble() * length).toLong())
+    }
     fun seekTo(value: Long) {
         val player = controller ?: return
-        val liveDuration = player.duration.takeIf { it > 0L } ?: duration
-        val clamped = value.coerceIn(0L, liveDuration.coerceAtLeast(0L))
-        player.seekTo(clamped)
-        position = clamped
+        val limit = player.duration.takeIf { it > 0L } ?: duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = value.coerceIn(0L, limit)
+        if (player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+            player.seekTo(target)
+            position = player.currentPosition.coerceAtLeast(0L)
+        }
     }
     fun queueTo(index: Int) { controller?.let { if (index in 0 until it.mediaItemCount) { it.seekToDefaultPosition(index); it.play() } } }
     fun removeQueue(index: Int) { controller?.let { if (index in 0 until it.mediaItemCount) it.removeMediaItem(index) } }

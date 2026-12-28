@@ -233,7 +233,7 @@ internal fun GlowProgressSlider(
                 dragFraction = next
                 onChangeState(next)
             },
-            onFinished = onFinishedState,
+            onFinished = { onFinishedState() },
         ),
     ) {
         when (style) {

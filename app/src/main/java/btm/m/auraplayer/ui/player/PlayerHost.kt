@@ -150,7 +150,6 @@ internal fun PlayerHost(model: AuraViewModel, backdrop: Backdrop, miniVisible: B
     val song = liveSong ?: retainedSong ?: return
     val appearance by model.app.nowPlaying.state.collectAsState()
     val context = LocalContext.current
-    val mixVisual by model.app.auraMix.visual.collectAsState()
     var foreground by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         foreground = true
@@ -2584,7 +2583,7 @@ internal fun PlayerProgressSection(
     onQualityMenuExpanded: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var scrub by remember(song.key) { mutableStateOf<Float?>(null) }
+    var scrub by remember(song.key, model.queueIndex) { mutableStateOf<Float?>(null) }
     val value = scrub ?: if (model.duration > 0) model.position.toFloat() / model.duration else 0f
     val sliderMod = Modifier
         .padding(horizontal = horizontalInset)
@@ -2593,63 +2592,65 @@ internal fun PlayerProgressSection(
         .then(if (queueOpen) Modifier.clearAndSetSemantics {} else Modifier)
     Column(modifier) {
         val surfaceStyle = LocalPlayerSurfaceStyle.current
-        when {
-            appearance.glowProgress != GlowProgressStyle.OFF -> {
-                val isLightGlowSurface = (expressive?.dark == false) || (oneUi?.dark == false) || (!surfaceStyle.isDark && expressive == null && oneUi == null)
-                val glowAccent = oneUi?.accentDeep
-                    ?: expressive?.primary
-                    ?: surfaceStyle.glowAccent
-                    ?: vibrantCoverGlowColor(coverPalette, isLightSurface = isLightGlowSurface)
-                val glowTrack = when {
-                    oneUi != null -> oneUi.track.copy(alpha = if (oneUi.dark) .75f else .85f)
-                    expressive != null -> expressive.surfaceContainerHighest.copy(alpha = if (expressive.dark) .55f else .85f)
-                    else -> surfaceStyle.activeInk.copy(alpha = if (isLightGlowSurface) .18f else .28f)
+        key(song.key, model.queueIndex) {
+            when {
+                appearance.glowProgress != GlowProgressStyle.OFF -> {
+                    val isLightGlowSurface = (expressive?.dark == false) || (oneUi?.dark == false) || (!surfaceStyle.isDark && expressive == null && oneUi == null)
+                    val glowAccent = oneUi?.accentDeep
+                        ?: expressive?.primary
+                        ?: surfaceStyle.glowAccent
+                        ?: vibrantCoverGlowColor(coverPalette, isLightSurface = isLightGlowSurface)
+                    val glowTrack = when {
+                        oneUi != null -> oneUi.track.copy(alpha = if (oneUi.dark) .75f else .85f)
+                        expressive != null -> expressive.surfaceContainerHighest.copy(alpha = if (expressive.dark) .55f else .85f)
+                        else -> surfaceStyle.activeInk.copy(alpha = if (isLightGlowSurface) .18f else .28f)
+                    }
+                    GlowProgressSlider(
+                        style = appearance.glowProgress,
+                        value = value,
+                        playing = model.playing && scrub == null,
+                        label = tr("playback_progress", "播放进度"),
+                        accentColor = glowAccent,
+                        trackColor = glowTrack,
+                        isLightSurface = isLightGlowSurface,
+                        waveform = model.app.effects.outputWaveform,
+                        active = active && !queueOpen && controlsVisibility > .01f,
+                        modifier = sliderMod,
+                        onChange = { scrub = it },
+                        onFinished = { scrub?.let { model.seekFraction(song.key, it) }; scrub = null },
+                        enabled = model.duration > 0 && !queueOpen,
+                    )
                 }
-                GlowProgressSlider(
-                    style = appearance.glowProgress,
+                expressive != null -> MaterialWavyProgressSlider(
                     value = value,
                     playing = model.playing && scrub == null,
                     label = tr("playback_progress", "播放进度"),
-                    accentColor = glowAccent,
-                    trackColor = glowTrack,
-                    isLightSurface = isLightGlowSurface,
-                    waveform = model.app.effects.outputWaveform,
-                    active = active && !queueOpen && controlsVisibility > .01f,
+                    activeColor = expressive.primary,
+                    trackColor = expressive.surfaceContainerHighest.copy(alpha = if (expressive.dark) .55f else .85f),
                     modifier = sliderMod,
                     onChange = { scrub = it },
-                    onFinished = { model.seekTo(((scrub ?: value) * model.duration).toLong()); scrub = null },
+                    onFinished = { scrub?.let { model.seekFraction(song.key, it) }; scrub = null },
                     enabled = model.duration > 0 && !queueOpen,
                 )
+                oneUi != null -> OneUiPlayerProgressSlider(
+                    value = value,
+                    label = tr("playback_progress", "播放进度"),
+                    colors = oneUi,
+                    modifier = sliderMod,
+                    onChange = { scrub = it },
+                    onFinished = { scrub?.let { model.seekFraction(song.key, it) }; scrub = null },
+                    enabled = model.duration > 0 && !queueOpen,
+                )
+                else -> PillSlider(
+                    value = value,
+                    label = tr("playback_progress", "播放进度"),
+                    modifier = sliderMod,
+                    onChange = { scrub = it },
+                    onFinished = { scrub?.let { model.seekFraction(song.key, it) }; scrub = null },
+                    enabled = model.duration > 0 && !queueOpen,
+                    inkColor = surfaceStyle.activeInk,
+                )
             }
-            expressive != null -> MaterialWavyProgressSlider(
-                value = value,
-                playing = model.playing && scrub == null,
-                label = tr("playback_progress", "播放进度"),
-                activeColor = expressive.primary,
-                trackColor = expressive.surfaceContainerHighest.copy(alpha = if (expressive.dark) .55f else .85f),
-                modifier = sliderMod,
-                onChange = { scrub = it },
-                onFinished = { model.seekTo(((scrub ?: value) * model.duration).toLong()); scrub = null },
-                enabled = model.duration > 0 && !queueOpen,
-            )
-            oneUi != null -> OneUiPlayerProgressSlider(
-                value = value,
-                label = tr("playback_progress", "播放进度"),
-                colors = oneUi,
-                modifier = sliderMod,
-                onChange = { scrub = it },
-                onFinished = { model.seekTo(((scrub ?: value) * model.duration).toLong()); scrub = null },
-                enabled = model.duration > 0 && !queueOpen,
-            )
-            else -> PillSlider(
-                value = value,
-                label = tr("playback_progress", "播放进度"),
-                modifier = sliderMod,
-                onChange = { scrub = it },
-                onFinished = { model.seekTo(((scrub ?: value) * model.duration).toLong()); scrub = null },
-                enabled = model.duration > 0 && !queueOpen,
-                inkColor = surfaceStyle.activeInk,
-            )
         }
         Box(
             Modifier
@@ -2682,11 +2683,10 @@ internal fun PlayerProgressSection(
             val actualQuality = model.streamInfo?.level?.let { level -> StreamQuality.entries.firstOrNull { it.level == level } }
             val usbStatus by model.app.effects.usbStatus.collectAsState()
             val usbExclusivePrefix = if (usbStatus is UsbExclusiveStatus.Active) "${tr("player_usb_exclusive_badge", "USB 独占")} · " else ""
-            val mixVisual by model.app.auraMix.visual.collectAsState()
+            val mixing by model.app.auraMix.mixing.collectAsState()
             val mixAccent = expressive?.primary ?: oneUi?.accentDeep ?: surfaceStyle.glowAccent ?: timeColor
-            val activeMix = mixVisual
-            if (activeMix != null) {
-                // 混音期间：把音质徽章换成 automix + 辉光进度
+            if (mixing) {
+                // 混音期间：把音质徽章换成 automix
                 AuraMixBadge(
                     accent = mixAccent,
                     modifier = Modifier.align(Alignment.Center),

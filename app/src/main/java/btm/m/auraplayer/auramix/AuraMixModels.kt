@@ -17,8 +17,22 @@ object AuraMixTuning {
     const val PRELOAD_WINDOW_MS = 30_000L
     const val MIN_FADE_MS = 3_000L
     const val MAX_FADE_MS = 10_000L
-    /** 低于该时长的曲目不做衔接（HyPlayer 以 30s 为门槛，这里放宽到 5s 以覆盖短曲）。 */
-    const val MIN_TRACK_MS = 5_000L
+    const val MIN_TRACK_MS = PRELOAD_WINDOW_MS
+}
+
+internal object MixTiming {
+    fun preload(duration: Long, remaining: Long) = duration >= AuraMixTuning.MIN_TRACK_MS &&
+        remaining in 1L..AuraMixTuning.PRELOAD_WINDOW_MS
+
+    fun window(auto: Boolean, configured: Long): Long = if (auto) AuraMixTuning.MAX_FADE_MS
+        else configured.coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS)
+
+    // Trigger against media position, then convert the available overlap to elapsed time.
+    fun length(remaining: Long, window: Long, nextDuration: Long, speed: Float): Long {
+        if (remaining !in 1L..window || speed <= 0f || !speed.isFinite()) return 0L
+        val nextLimit = if (nextDuration > 0L) nextDuration / 2 else remaining
+        return (minOf(remaining, nextLimit) / speed.toDouble()).toLong().takeIf { it >= 250L } ?: 0L
+    }
 }
 
 data class AudioFeatures(

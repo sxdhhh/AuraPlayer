@@ -13,6 +13,7 @@ class EffectsRenderersFactory(
     context: Context,
     private val store: EffectsStore,
     private val auraSing: AuraSingEngine? = null,
+    private val isPrimary: () -> Boolean = { true },
     private val onUsbSinkCreated: (UsbExclusiveAudioSink) -> Unit = {},
 ) : DefaultRenderersFactory(context) {
     init {
@@ -29,20 +30,21 @@ class EffectsRenderersFactory(
         val usbSink = UsbExclusiveAudioSink(
             delegate = PlaybackSpeedAudioSink(context),
             context = context,
-            isExclusiveEnabled = { store.usbExclusiveEnabled },
+            isExclusiveEnabled = { isPrimary() && store.usbExclusiveEnabled },
             bufferMsProvider = { store.usbBufferDurationMs },
             lockFixedFormatProvider = { store.usbLockFixedFormatEnabled },
             usbVolumeProvider = { store.usbVolumeLevel },
-            onStatusChanged = { store.updateUsbStatus(it) },
+            onStatusChanged = { if (isPrimary()) store.updateUsbStatus(it) },
         )
         onUsbSinkCreated(usbSink)
         return ProcessingAudioSink(
             sink = usbSink,
+            isPrimary = isPrimary,
             waveform = store.outputWaveform,
             auraSing = auraSing,
             smartStyle = { store.activeSmartStyle },
             trackGeneration = { store.trackGeneration },
-            onSmartConfig = { store.liveSmartConfig = it },
+            onSmartConfig = { if (isPrimary()) store.liveSmartConfig = it },
             antiClipping = { store.antiClippingEnabled },
         ) { store.realtimeConfig }
     }

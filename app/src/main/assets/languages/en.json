@@ -115,7 +115,7 @@
     "audition_failed": "Unable to preview this audio file",
     "audition_song": "Preview",
     "aura_mix_auto": "Automatically calculate transition",
-    "aura_mix_auto_summary": "Use the opening, ending and loudness envelope to choose the fade",
+    "aura_mix_auto_summary": "Preload 30 seconds ahead and start crossfading with about 10 seconds left",
     "aura_sing_cache_count_summary": "%d cached tracks · %s",
     "aura_sing_cache_empty": "No separated vocal & instrumental cache yet. Enable Aura Sing in Now Playing to separate and cache tracks locally.",
     "aura_sing_cache_empty_summary": "No separated stem cache yet",

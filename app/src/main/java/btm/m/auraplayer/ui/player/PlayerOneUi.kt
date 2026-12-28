@@ -189,7 +189,7 @@ internal fun OneUiPlayerProgressSlider(
                 dragFraction = next
                 onChangeState(next)
             },
-            onFinished = onFinishedState,
+            onFinished = { onFinishedState() },
         ),
     ) {
         val trackPx = trackThickness.toPx().coerceAtMost(size.height * 0.7f)

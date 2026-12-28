@@ -11,6 +11,7 @@ import java.nio.ByteBuffer
 @UnstableApi
 internal class ProcessingAudioSink(
     sink: AudioSink,
+    private val isPrimary: () -> Boolean = { true },
     private val waveform: OutputWaveform? = null,
     private val auraSing: AuraSingEngine? = null,
     smartStyle: () -> SoundStyle? = { null },
@@ -47,14 +48,14 @@ internal class ProcessingAudioSink(
         sampleRate = inputFormat.sampleRate
         encoding = inputFormat.pcmEncoding
         channels = inputFormat.channelCount
-        waveform?.reset()
+        if (isPrimary()) waveform?.reset()
         chunkBytes = (sampleRate / 100).coerceAtLeast(1) * frameSize
         configured = true
         pendingInput = null; pendingOutput = null
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
     }
     override fun handleDiscontinuity() {
-        auraSing?.onAudioSinkDiscontinuity()
+        if (isPrimary()) auraSing?.onAudioSinkDiscontinuity()
         super.handleDiscontinuity()
     }
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
@@ -73,7 +74,7 @@ internal class ProcessingAudioSink(
                 val end = readPosition + minOf(chunkBytes, buffer.limit() - readPosition)
                 val chunk = buffer.duplicate().apply { position(readPosition); limit(end) }
                 chunkTimeUs = presentationTimeUs + (readPosition - startPosition).toLong() / frameSize * 1_000_000 / sampleRate
-                val inputForProcessor = if (auraSing != null && auraSing.isAudioMixingActive) {
+                val inputForProcessor = if (isPrimary() && auraSing != null && auraSing.isAudioMixingActive) {
                     val len = chunk.remaining()
                     var scratch = singScratch
                     if (scratch == null || scratch.capacity() < len) {
@@ -86,12 +87,12 @@ internal class ProcessingAudioSink(
                     auraSing.processAudioChunk(scratch, chunkTimeUs, encoding, channels, sampleRate)
                     scratch
                 } else {
-                    auraSing?.processAudioChunk(chunk, chunkTimeUs, encoding, channels, sampleRate)
+                    if (isPrimary()) auraSing?.processAudioChunk(chunk, chunkTimeUs, encoding, channels, sampleRate)
                     chunk
                 }
                 processor.queueInput(inputForProcessor)
                 pendingOutput = processor.output
-                waveform?.offer(pendingOutput!!, encoding, channels, sampleRate)
+                if (isPrimary()) waveform?.offer(pendingOutput!!, encoding, channels, sampleRate)
                 readPosition = end
             }
             // Preserve the same processed chunk and timestamp across partial AudioTrack writes.
@@ -103,15 +104,15 @@ internal class ProcessingAudioSink(
         return true
     }
     override fun flush() {
-        waveform?.reset()
-        auraSing?.onAudioSinkFlush()
+        if (isPrimary()) waveform?.reset()
+        if (isPrimary()) auraSing?.onAudioSinkFlush()
         pendingInput = null; pendingOutput = null
         if (configured) processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
         super.flush()
     }
     override fun reset() {
-        waveform?.reset()
-        auraSing?.onAudioSinkFlush()
+        if (isPrimary()) waveform?.reset()
+        if (isPrimary()) auraSing?.onAudioSinkFlush()
         pendingInput = null; pendingOutput = null; configured = false
         processor.reset(); super.reset()
     }

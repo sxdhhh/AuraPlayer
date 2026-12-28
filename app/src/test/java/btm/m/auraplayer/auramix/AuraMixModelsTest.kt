@@ -23,8 +23,8 @@ class AuraMixModelsTest {
     @Test fun traditionalStartsAtConfiguredTail() {
         val plan = TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 5000, feature(200000), feature(180000))
         assertEquals(5000, plan.overlapMs)
-        assertEquals(195000, plan.fadeStartMs)
-        assertEquals(200000, plan.fadeEndMs)
+        assertEquals(195000L, plan.fadeStartMs ?: -1L)
+        assertEquals(200000L, plan.fadeEndMs ?: -1L)
     }
 
     @Test fun unknownOrShortTracksCut() {
@@ -44,5 +44,31 @@ class AuraMixModelsTest {
         assertEquals(0.0, start.second, .0001)
         assertEquals(0.0, end.first, .0001)
         assertEquals(1.0, end.second, .0001)
+    }
+
+    @Test fun autoUsesTenSecondsEvenWithLegacyThreeSecondPreference() {
+        assertEquals(10000L, MixTiming.window(true, 3000L))
+        assertEquals(5000L, MixTiming.window(false, 5000L))
+        assertEquals(3000L, MixTiming.window(false, 600L))
+        assertEquals(10000L, MixTiming.window(false, 13000L))
+        assertTrue(!MixTiming.preload(29999, 10000))
+        assertTrue(!MixTiming.preload(90000, 30001))
+        assertTrue(MixTiming.preload(90000, 30000))
+        assertTrue(!MixTiming.preload(90000, 0))
+    }
+
+    @Test fun overlapRespectsReadinessAndSpeed() {
+        assertEquals(0L, MixTiming.length(10001, 10000, 180000, 1f))
+        assertEquals(10000L, MixTiming.length(10000, 10000, 180000, 1f))
+        assertEquals(3250L, MixTiming.length(6500, 10000, 180000, 2f))
+        assertEquals(2000L, MixTiming.length(10000, 10000, 4000, 1f))
+        assertEquals(0L, MixTiming.length(80, 10000, 180000, 1f))
+    }
+
+    @Test fun equalPowerThroughoutOverlap() {
+        for (step in 0..100) {
+            val (a, b) = CrossfadeCurve.gains(step / 100.0)
+            assertEquals(1.0, a * a + b * b, 1e-9)
+        }
     }
 }

@@ -13,6 +13,16 @@ import org.json.JSONObject
 
 @UnstableApi
 internal class SessionLyricsPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
+    fun promote(next: Player) {
+        val previous = getPlayer()
+        try {
+            setPlayer(next)
+        } catch (error: Exception) {
+            setPlayer(previous)
+            throw error
+        }
+    }
+
     private data class PublishedLyrics(val mediaId: String, val text: String)
 
     private var colorOsLyrics: PublishedLyrics? = null
