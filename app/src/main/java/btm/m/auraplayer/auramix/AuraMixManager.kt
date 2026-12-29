@@ -1,230 +1,425 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.auramix
 
-import android.os.SystemClock
-import android.util.Log
+import android.content.Context
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ShuffleOrder
+import androidx.media3.datasource.DataSource
+import btm.m.auraplayer.audio.EffectsStore
+import btm.m.auraplayer.data.NetworkTrafficPolicy
+import btm.m.auraplayer.playback.AuraPlaybackEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/** One owner per deck, on the service main looper. Promotion transfers ownership
- * of the buffered decoder itself. No seek, re-prepare or replay at fade end. */
+/**
+ * Coordinates Apple Music AutoMix-level transitions on top of AuraPlayer's single Media3 ExoPlayer.
+ *
+ * Responsibilities:
+ *  - Pre-analyzes current (TAIL) and next (HEAD) tracks (local and cached/bounded cloud streams)
+ *    for BPM, beat/downbeat grids, Camelot musical key, LUFS loudness, and vocal/phrase cues.
+ *  - Plans transitions (beat-match mix, harmonic blend, crossfade, or album-continuity gapless pass).
+ *  - Pre-decodes & WSOLA time-stretches Track B into a `PreparedMixDeck` ahead of the mix point.
+ *  - Arms `AuraMixAudioEngine` inside `ProcessingAudioSink` (never mutating `ExoPlayer.volume`).
+ *  - Streams 60 fps visual transition progress and executes the zero-gap `ptsOffsetUs` handoff.
+ */
 @UnstableApi
-internal class AuraMixManager(
-    private var primary: ExoPlayer,
-    private val settings: AuraMixSettings,
-    scope: CoroutineScope,
-    private val allowed: () -> Boolean,
-    private val createDeck: () -> ExoPlayer,
-    private val promote: (ExoPlayer, ExoPlayer) -> Unit,
-    private val targetVolume: () -> Float,
+class AuraMixManager(
+    private val context: Context,
+    private val engine: AuraPlaybackEngine,
+    private val dataSourceFactory: DataSource.Factory,
+    private val effects: EffectsStore,
+    val settings: AuraMixSettings,
+    val audioEngine: AuraMixAudioEngine,
+    private val scope: CoroutineScope,
+    private val onAutoMixTransition: () -> Unit = {},
 ) : Player.Listener {
-    private data class Prepared(val deck: ExoPlayer, val from: Int, val to: Int, val revision: Long)
-    private data class Fade(val old: ExoPlayer, val envelope: MixEnvelope)
-    private var prepared: Prepared? = null
-    private var fade: Fade? = null
-    private var revision = 0L
-    private var retryAfter = 0L
-    private var closed = false
-    private var suppressTail = false
-    private val job = scope.launch {
-        primary.addListener(this@AuraMixManager)
-        while (isActive && !closed) {
+    private val main: Player get() = engine.player
+    private val profileCache = AuraMixProfileCache(context)
+    private var watcher: Job? = null
+    private var analysisJob: Job? = null
+    private var prepareJob: Job? = null
+    private var plannedKey: String? = null
+    private var plannedPlan: TransitionPlan? = null
+    private var armedKey: String? = null
+    private var visualActive = false
+
+    init {
+        main.addListener(this)
+        audioEngine.setHandoffCallback {
+            scope.launch(Dispatchers.Main.immediate) {
+                executeHandoffIfPending()
+            }
+        }
+        audioEngine.notifyTrackPosition(main.currentPosition.coerceAtLeast(0L))
+        watcher = scope.launch(Dispatchers.Main.immediate) { watch() }
+    }
+
+    private fun isTransportActive(): Boolean {
+        val playbackState = main.playbackState
+        return main.playWhenReady &&
+            playbackState != Player.STATE_IDLE &&
+            playbackState != Player.STATE_ENDED
+    }
+
+    private suspend fun watch() {
+        while (kotlin.coroutines.coroutineContext.isActive) {
+            val config = settings.state.value
+            val effectiveEnabled = config.enabled && config.mode != AuraMixMode.OFF
+            if (!effectiveEnabled || !isTransportActive() || engine.pauseAtEndOfMediaItems) {
+                if (audioEngine.isActivelyMixing || audioEngine.currentState != AuraMixAudioEngine.State.IDLE) {
+                    if (!isTransportActive() || !effectiveEnabled || engine.pauseAtEndOfMediaItems) {
+                        cancelAll(clearUpcoming = !effectiveEnabled)
+                    }
+                } else if (!effectiveEnabled) {
+                    settings.publishUpcoming(null)
+                }
+                delay(100L)
+                continue
+            }
+
+            // While actively mixing, publish 60 fps visual progress and check for handoff trigger.
+            if (audioEngine.isActivelyMixing) {
+                executeHandoffIfPending()
+                publishLiveVisual()
+                delay(16L)
+                continue
+            } else if (visualActive) {
+                visualActive = false
+                settings.publishVisual(null)
+            }
+
+            val current = main.currentMediaItem
+            val nextIndex = main.nextMediaItemIndex
+            val next = if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until main.mediaItemCount) {
+                main.getMediaItemAt(nextIndex)
+            } else {
+                null
+            }
+            val duration = main.duration
+            if (current == null || next == null || duration <= 0L) {
+                if (plannedKey != null) cancelAll(clearUpcoming = true)
+                delay(150L)
+                continue
+            }
+
+            val sameAlbum = isSameAlbumSequential(current, next)
+            val repeatOne = main.repeatMode == Player.REPEAT_MODE_ONE
+            val speed = main.playbackParameters.speed
+            val key = buildPlanKey(current.mediaId, next.mediaId, config, sameAlbum, repeatOne, speed)
+
+            if (plannedKey != key) {
+                cancelAll(clearUpcoming = true)
+                plannedKey = key
+                startPlanning(key, config, current, next, duration, sameAlbum, repeatOne, speed)
+            }
+
+            val plan = plannedPlan
+            val fadeStart = plan?.fadeStartMs
+            if (plan != null && plan.enabled && fadeStart != null) {
+                val pos = main.currentPosition.coerceAtLeast(0L)
+                val leadWindowMs = 30_000L
+                if (armedKey != key && prepareJob?.isActive != true && pos >= (fadeStart - leadWindowMs).coerceAtLeast(0L)) {
+                    // Only prepare if user playback speed is close to normal (1.0x)
+                    if (kotlin.math.abs(speed - 1f) <= 0.05f) {
+                        startPreparingDeck(key, current, next, plan)
+                    }
+                }
+            }
+
+            delay(80L)
+        }
+    }
+
+    private fun startPlanning(
+        key: String,
+        config: AuraMixConfig,
+        current: MediaItem,
+        next: MediaItem,
+        currentDurationMs: Long,
+        sameAlbumSequential: Boolean,
+        repeatOne: Boolean,
+        userSpeed: Float,
+    ) {
+        analysisJob?.cancel()
+        analysisJob = scope.launch {
             try {
-                tick()
+                val contextInfo = TransitionContext(
+                    sameAlbumSequential = sameAlbumSequential,
+                    repeatOne = repeatOne,
+                    userPlaybackSpeed = userSpeed,
+                )
+                if (repeatOne) {
+                    applyPlan(key, TransitionPlan.CUT)
+                    return@launch
+                }
+                if (config.respectAlbumContinuity && sameAlbumSequential) {
+                    applyPlan(key, TransitionPlan.GAPLESS)
+                    return@launch
+                }
+
+                val mode = if (config.autoCalculate) AuraMixMode.SMART else config.mode
+                if (mode == AuraMixMode.TRADITIONAL) {
+                    val nextDur = next.mediaMetadata.durationMs ?: currentDurationMs
+                    val curStub = stubProfile(current.mediaId, currentDurationMs)
+                    val nxtStub = stubProfile(next.mediaId, nextDur)
+                    val plan = TransitionPlanner.plan(config, curStub, nxtStub, contextInfo)
+                    applyPlan(key, plan)
+                    return@launch
+                }
+
+                val curProfile = loadOrAnalyze(current, AudioEdge.TAIL, currentDurationMs)
+                val nextDurationHint = next.mediaMetadata.durationMs ?: 0L
+                val nxtProfile = loadOrAnalyze(next, AudioEdge.HEAD, nextDurationHint)
+                var plan = TransitionPlanner.plan(config, curProfile, nxtProfile, contextInfo)
+                if (!plan.enabled && plan.strategy != TransitionStrategy.GAPLESS_PASS && currentDurationMs > 4_000L) {
+                    // Graceful bounded fallback if analysis fails on an unusual codec/container
+                    val fallbackConfig = config.copy(autoCalculate = false, mode = AuraMixMode.TRADITIONAL, durationMs = config.durationMs.coerceAtMost(currentDurationMs / 4))
+                    val nextDur = next.mediaMetadata.durationMs ?: currentDurationMs
+                    plan = TransitionPlanner.plan(fallbackConfig, stubProfile(current.mediaId, currentDurationMs), stubProfile(next.mediaId, nextDur), contextInfo)
+                }
+                applyPlan(key, plan)
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (error: Exception) {
-                Log.w("AuraMix", "Transition cancelled", error)
-                reset()
-                retryAfter = SystemClock.elapsedRealtime() + 3000L
+            } catch (_: Throwable) {
+                if (plannedKey == key) applyPlan(key, TransitionPlan.CUT)
             }
-            delay(when {
-                fade != null -> 16L
-                prepared != null -> 35L
-                else -> 250L
-            })
         }
     }
 
-    private fun tick() {
-        val cfg = settings.state.value
-        val out = primary
-        if (!cfg.enabled || cfg.mode == AuraMixMode.OFF || !allowed() || !out.isPlaying ||
-            out.pauseAtEndOfMediaItems || out.repeatMode == Player.REPEAT_MODE_ONE || out.isPlayingAd) {
-            if (fade != null || prepared != null) reset()
-            return
-        }
-        fade?.let { mix ->
-            val old = mix.old
-            if (!old.isPlaying || old.playerError != null) return finish()
-            val left = old.duration.takeIf { it > 0L }?.minus(old.currentPosition) ?: Long.MAX_VALUE
-            val fraction = mix.envelope.advance(SystemClock.elapsedRealtime(), out.playbackParameters.speed, left)
-            if (fraction >= 1.0) return finish()
-            if (old.playbackParameters != out.playbackParameters) old.playbackParameters = out.playbackParameters
-            val (down, up) = CrossfadeCurve.gains(fraction)
-            val volume = targetVolume()
-            out.volume = (volume * up).toFloat()
-            old.volume = (volume * down).toFloat()
-            return
-        }
-        val next = out.nextMediaItemIndex
-        val current = out.currentMediaItemIndex
-        val duration = out.duration
-        val remaining = duration - out.currentPosition
-        if (remaining > AuraMixTuning.PRELOAD_WINDOW_MS) suppressTail = false
-        if (out.mediaItemCount < 2 || current == next || next !in 0 until out.mediaItemCount ||
-            out.isCurrentMediaItemLive || !MixTiming.preload(duration, remaining)) {
-            discard()
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        if (suppressTail) {
-            if (remaining <= MixTiming.window(cfg.autoCalculate, cfg.durationMs)) return
-            suppressTail = false
-        }
-        if (now < retryAfter) return
-        val ticket = prepared
-        if (ticket == null) {
-            prepare(out, current, next)
-            return
-        }
-        val into = ticket.deck
-        if (ticket.revision != revision || ticket.from != current || ticket.to != next ||
-            into.mediaItemCount != out.mediaItemCount || into.currentMediaItemIndex != next ||
-            into.currentMediaItem != out.getMediaItemAt(next)) return discard()
-        if (into.playerError != null || into.playbackState == Player.STATE_ENDED) {
-            discard()
-            retryAfter = now + 3000L
-            return
-        }
-        val window = MixTiming.window(cfg.autoCalculate, cfg.durationMs)
-        if (remaining > window || into.playbackState != Player.STATE_READY || into.isCurrentMediaItemLive || into.isPlayingAd) return
-        val buffered = into.bufferedPosition - into.currentPosition
-        if (!MixTiming.readyForOverlap(buffered, remaining, into.duration)) return
-        val speed = out.playbackParameters.speed
-        val length = MixTiming.length(remaining, window, into.duration, speed)
-        if (length == 0L) return
-        if (into.playbackParameters != out.playbackParameters) into.playbackParameters = out.playbackParameters
-        val startedAt = SystemClock.elapsedRealtime()
-        into.play()
-        if (!into.isPlaying) {
-            discard()
-            retryAfter = now + 1000L
-            return
-        }
-        // Detach old listeners before stopping its queue from automatically advancing.
-        out.removeListener(this)
-        try {
-            out.setPauseAtEndOfMediaItems(true)
-            promote(out, into)
-        } catch (error: Exception) {
-            out.setPauseAtEndOfMediaItems(false)
-            out.addListener(this)
-            throw error
-        }
-        prepared = null
-        primary = into
-        fade = Fade(out, MixEnvelope(length * speed.toDouble(), startedAt, speed))
-        into.addListener(this)
-        settings.setMixing(true)
-        Log.i("AuraMix", "Promoted $current->$next remaining=$remaining fade=$length")
-    }
-
-    private fun prepare(out: ExoPlayer, current: Int, next: Int) {
-        val items = List(out.mediaItemCount) { out.getMediaItemAt(it) }
-        val player = createDeck()
-        prepared = Prepared(player, current, next, revision)
-        player.volume = 0f
-        player.skipSilenceEnabled = out.skipSilenceEnabled
-        player.repeatMode = out.repeatMode
-        player.playbackParameters = out.playbackParameters
-        player.setMediaItems(items, next, 0L)
-        if (out.shuffleModeEnabled) {
-            val timeline = out.currentTimeline
-            var index = timeline.getFirstWindowIndex(true)
-            val order = IntArray(items.size) {
-                val value = index
-                index = timeline.getNextWindowIndex(value, Player.REPEAT_MODE_OFF, true)
-                value
-            }
-            player.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
-            player.shuffleModeEnabled = true
-        }
-        player.prepare()
-    }
-
-    private fun release(deck: ExoPlayer) {
-        runCatching { deck.volume = 0f }
-        runCatching { deck.pause() }
-        runCatching { deck.release() }.onFailure { Log.w("AuraMix", "Deck release failed", it) }
-    }
-
-    private fun discard() {
-        val pending = prepared ?: return
-        prepared = null
-        release(pending.deck)
-    }
-
-    private fun finish() {
-        val current = fade ?: return
-        fade = null
-        settings.setMixing(false)
-        try { primary.volume = targetVolume() } finally { release(current.old) }
-    }
-
-    fun reset() {
-        revision++
-        retryAfter = 0L
-        discard()
-        finish()
-    }
-
-    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-        reset()
-        // A deliberate scrub into the last few seconds should audition that tail,
-        // not immediately jump to another song. An ordinary seek before the mix
-        // window still allows the next automatic transition.
-        val cfg = settings.state.value
-        suppressTail = reason == Player.DISCONTINUITY_REASON_SEEK &&
-            oldPosition.mediaItemIndex == newPosition.mediaItemIndex && primary.duration > 0L &&
-            primary.duration - newPosition.positionMs <= MixTiming.window(cfg.autoCalculate, cfg.durationMs)
-        if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-            Log.d("AuraMix", "Seek index=${newPosition.mediaItemIndex} ms=${newPosition.positionMs}")
-            retryAfter = SystemClock.elapsedRealtime() + 400L
-        }
-    }
-    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-        if (reason != Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) return
-        // Radio and cloud queues append during a promotion. A new timeline invalidates
-        // the preload snapshot, not an audible fade. A change of the playing item
-        // is handled separately by onPositionDiscontinuity, including duplicate IDs.
-        revision++
-        discard()
-    }
-    override fun onRepeatModeChanged(repeatMode: Int) = reset()
-    override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = reset()
-    override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
-        val active = fade
-        if (active != null) {
-            active.envelope.advance(SystemClock.elapsedRealtime(), playbackParameters.speed, Long.MAX_VALUE)
-            active.old.playbackParameters = playbackParameters
+    private fun applyPlan(key: String, plan: TransitionPlan) {
+        if (plannedKey != key) return
+        plannedPlan = plan
+        val hint = if (plan.enabled || plan.strategy == TransitionStrategy.GAPLESS_PASS) {
+            AuraMixUpcomingHint(
+                strategy = plan.strategy,
+                fromBpm = plan.fromBpm,
+                toBpm = plan.toBpm,
+                reason = plan.reason,
+            )
         } else {
-            prepared?.deck?.playbackParameters = playbackParameters
+            null
+        }
+        settings.publishUpcoming(hint)
+    }
+
+    private fun startPreparingDeck(key: String, current: MediaItem, next: MediaItem, plan: TransitionPlan) {
+        val nextUri = next.localConfiguration?.uri ?: return
+        prepareJob?.cancel()
+        prepareJob = scope.launch {
+            try {
+                val targetSr = audioEngine.activeSampleRate.takeIf { it in 8_000..192_000 } ?: 44_100
+                val metered = NetworkTrafficPolicy.isMetered(context)
+                val deck = MixDeckDecoder.prepare(
+                    context = context,
+                    currentMediaId = current.mediaId,
+                    nextMediaId = next.mediaId,
+                    nextUri = nextUri,
+                    plan = plan,
+                    targetSampleRate = targetSr,
+                    dataSourceFactory = dataSourceFactory,
+                    isMetered = metered,
+                    preferNativeDecoder = engine.mode == btm.m.auraplayer.audio.AudioEngineMode.AURA_NATIVE,
+                ) ?: return@launch
+                if (plannedKey != key || !main.playWhenReady || main.currentMediaItem?.mediaId != current.mediaId) return@launch
+                audioEngine.armDeck(deck)
+                val nextIdx = main.nextMediaItemIndex
+                if (isQueuedNext(nextIdx, next.mediaId)) {
+                    engine.preloadNextForMix(nextIdx, next.mediaId, deck.handoffTrackBSourceMs)
+                }
+                armedKey = key
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Keep normal Media3 transition if deck decoding fails.
+            }
         }
     }
-    override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) reset() }
+
+    private suspend fun loadOrAnalyze(item: MediaItem, edge: AudioEdge, durationHintMs: Long): TrackMixProfile? {
+        val cached = profileCache.get(item.mediaId, durationHintMs, edge)
+        if (cached != null) return cached
+        val uri = item.localConfiguration?.uri ?: return null
+        val metered = NetworkTrafficPolicy.isMetered(context)
+        val profile = AudioAnalyzer.analyzeProfile(
+            context = context,
+            mediaId = item.mediaId,
+            uri = uri,
+            edge = edge,
+            dataSourceFactory = dataSourceFactory,
+            knownDurationMs = durationHintMs,
+            isMetered = metered,
+        ) ?: return null
+        profileCache.put(item.mediaId, durationHintMs, edge, profile)
+        if (profile.durationMs != durationHintMs && profile.durationMs > 0L) {
+            profileCache.put(item.mediaId, profile.durationMs, edge, profile)
+        }
+        return profile
+    }
+
+    private fun executeHandoffIfPending() {
+        if (!audioEngine.consumeHandoffRequest()) return
+        val deck = audioEngine.currentDeck ?: return
+        val nextIndex = main.nextMediaItemIndex
+        if (!isQueuedNext(nextIndex, deck.nextMediaId)) {
+            cancelAll(clearUpcoming = false)
+            return
+        }
+        if (!audioEngine.beginHandoff()) return
+        onAutoMixTransition()
+        main.seekTo(nextIndex, deck.handoffTrackBSourceMs)
+    }
+
+    private fun publishLiveVisual() {
+        val deck = audioEngine.currentDeck ?: return
+        val current = main.currentMediaItem ?: return
+        val nextIndex = main.nextMediaItemIndex
+        val next = if (isQueuedNext(nextIndex, deck.nextMediaId)) main.getMediaItemAt(nextIndex) else return
+        visualActive = true
+        settings.publishVisual(
+            AuraMixVisualTransition(
+                fromArtwork = current.mediaMetadata.artworkUri?.toString().orEmpty(),
+                fromTitle = current.mediaMetadata.title?.toString().orEmpty(),
+                fromArtist = current.mediaMetadata.artist?.toString().orEmpty(),
+                toArtwork = next.mediaMetadata.artworkUri?.toString().orEmpty(),
+                toTitle = next.mediaMetadata.title?.toString().orEmpty(),
+                toArtist = next.mediaMetadata.artist?.toString().orEmpty(),
+                progress = audioEngine.liveProgress.coerceIn(0f, 1f),
+                strategy = deck.plan.strategy,
+                fromBpm = deck.plan.fromBpm,
+                toBpm = deck.plan.toBpm,
+                beatMatched = deck.plan.strategy == TransitionStrategy.BEAT_MATCH_MIX,
+                harmonicMatch = deck.plan.harmonicScore >= 0.65,
+            ),
+        )
+    }
+
+    private fun isSameAlbumSequential(current: MediaItem, next: MediaItem): Boolean {
+        if (main.shuffleModeEnabled) return false
+        val albumA = current.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        val albumB = next.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        return albumA.isNotBlank() && albumA.equals(albumB, ignoreCase = true)
+    }
+
+    private fun isQueuedNext(index: Int, mediaId: String): Boolean =
+        index != C.INDEX_UNSET &&
+            index in 0 until main.mediaItemCount &&
+            main.getMediaItemAt(index).mediaId == mediaId
+
+    private fun stubProfile(mediaId: String, durationMs: Long): TrackMixProfile = TrackMixProfile(
+        mediaId = mediaId,
+        durationMs = durationMs,
+        contentStartMs = 0L,
+        contentEndMs = durationMs,
+        leadingSilenceMs = 0L,
+        trailingSilenceMs = 0L,
+        rmsDb = -18.0,
+        peakDb = -1.0,
+        loudnessLufs = -14.0,
+        confidence = 0.5,
+    )
+
+    private fun buildPlanKey(
+        currentId: String,
+        nextId: String,
+        config: AuraMixConfig,
+        sameAlbum: Boolean,
+        repeatOne: Boolean,
+        speed: Float,
+    ): String = "$currentId->$nextId:${config.mode}:${config.autoCalculate}:${config.durationMs}:" +
+        "${config.beatMatch}:${config.eqTransition}:${config.loudnessMatch}:${config.respectAlbumContinuity}:" +
+        "$sameAlbum:$repeatOne:${(speed * 100).toInt()}"
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        audioEngine.notifyTrackPosition(main.currentPosition.coerceAtLeast(0L))
+        if (visualActive && !audioEngine.isActivelyMixing) {
+            visualActive = false
+            settings.publishVisual(null)
+        }
+        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+            plannedKey = null
+            plannedPlan = null
+            armedKey = null
+        }
+    }
+
+    override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+    ) {
+        if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+            val isHandoffSeek = audioEngine.isHandoffInProgress
+            audioEngine.notifyTrackPosition(newPosition.positionMs.coerceAtLeast(0L))
+            if (!isHandoffSeek) {
+                // User manually scrubbed — cancel any active/armed mix immediately.
+                cancelAll(clearUpcoming = false)
+            }
+        }
+    }
+
+    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+        if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+            plannedKey = null
+            plannedPlan = null
+            if (!audioEngine.isActivelyMixing) {
+                armedKey = null
+                audioEngine.cancel()
+            }
+        }
+    }
+
+    override fun onRepeatModeChanged(repeatMode: Int) {
+        plannedKey = null
+        plannedPlan = null
+        if (!audioEngine.isActivelyMixing) audioEngine.cancel()
+    }
+
+    override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+        plannedKey = null
+        plannedPlan = null
+        if (!audioEngine.isActivelyMixing) audioEngine.cancel()
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+            cancelAll(clearUpcoming = true)
+        }
+    }
+
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (!playWhenReady) {
+            cancelAll(clearUpcoming = false)
+        }
+    }
+
+    private fun cancelAll(clearUpcoming: Boolean) {
+        analysisJob?.cancel()
+        analysisJob = null
+        prepareJob?.cancel()
+        prepareJob = null
+        plannedKey = null
+        plannedPlan = null
+        armedKey = null
+        visualActive = false
+        engine.cancelMixPreload()
+        audioEngine.cancel()
+        settings.publishVisual(null)
+        if (clearUpcoming) settings.publishUpcoming(null)
+    }
+
     fun close() {
-        closed = true
-        job.cancel()
-        primary.removeListener(this)
-        reset()
+        watcher?.cancel()
+        watcher = null
+        audioEngine.setHandoffCallback(null)
+        cancelAll(clearUpcoming = true)
+        main.removeListener(this)
     }
 }

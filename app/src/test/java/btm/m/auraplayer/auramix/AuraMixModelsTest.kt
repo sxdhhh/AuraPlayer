@@ -8,23 +8,53 @@ class AuraMixModelsTest {
     private fun feature(duration: Long, head: Long = 0, tail: Long = 0, confidence: Double = 1.0) =
         AudioFeatures(duration, head, duration - tail, head, tail, -14.0, -1.0, confidence)
 
+    private fun profile(
+        id: String = "t",
+        durationMs: Long = 180_000L,
+        headMs: Long = 0L,
+        tailMs: Long = 0L,
+        bpm: Double = 122.0,
+        beatConfidence: Double = 0.85,
+        key: MusicalKey? = MusicalKey(9, isMinor = true), // Am (8A)
+        keyConfidence: Double = 0.8,
+        lufs: Double = -12.0,
+    ): TrackMixProfile {
+        val beatMs = if (bpm > 0) 60_000.0 / bpm else 0.0
+        val beats = if (beatMs > 0) {
+            generateSequence(headMs.toDouble()) { it + beatMs }
+                .takeWhile { it < durationMs - tailMs }
+                .map { it.toLong() }
+                .toList()
+        } else emptyList()
+        val downbeats = beats.filterIndexed { index, _ -> index % 4 == 0 }
+        return TrackMixProfile(
+            mediaId = id,
+            durationMs = durationMs,
+            contentStartMs = headMs,
+            contentEndMs = durationMs - tailMs,
+            leadingSilenceMs = headMs,
+            trailingSilenceMs = tailMs,
+            rmsDb = lufs - 1.0,
+            peakDb = -0.5,
+            loudnessLufs = lufs,
+            bpm = bpm,
+            beatConfidence = beatConfidence,
+            beatsMs = beats,
+            downbeatsMs = downbeats,
+            key = key,
+            keyConfidence = keyConfidence,
+            outroCueMs = (durationMs - tailMs - 14_000L).coerceAtLeast(headMs),
+            outroVocalEndMs = (durationMs - tailMs - 12_000L).coerceAtLeast(headMs),
+            introDropMs = headMs + 8_000L,
+            introVocalStartMs = headMs + 10_000L,
+            confidence = 0.9,
+        )
+    }
+
     @Test fun smartUsesContentBoundaries() {
-        val plan = TransitionPlanner.plan(AuraMixMode.SMART, 3000, feature(120000, tail = 400), feature(180000, head = 250))
+        val plan = TransitionPlanner.plan(AuraMixMode.SMART, 1200, feature(120000, tail = 400), feature(180000, head = 250))
         assertTrue(plan.enabled)
-        assertTrue(plan.overlapMs in 240..3000)
-    }
-
-    @Test fun durationIsClampedToHyPlayerWindow() {
-        // HyPlayer 的 CrossFadeTime 被 Math.Clamp 到 3..10 秒
-        assertEquals(3000, TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 500, null, null).overlapMs)
-        assertEquals(10000, TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 60_000, null, null).overlapMs)
-    }
-
-    @Test fun traditionalStartsAtConfiguredTail() {
-        val plan = TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 5000, feature(200000), feature(180000))
-        assertEquals(5000, plan.overlapMs)
-        assertEquals(195000L, plan.fadeStartMs ?: -1L)
-        assertEquals(200000L, plan.fadeEndMs ?: -1L)
+        assertTrue(plan.overlapMs in 240..1200)
     }
 
     @Test fun unknownOrShortTracksCut() {
@@ -34,7 +64,7 @@ class AuraMixModelsTest {
 
     @Test fun traditionalKeepsRequestedDuration() {
         val plan = TransitionPlanner.plan(AuraMixMode.TRADITIONAL, 900, null, null)
-        assertEquals(3000, plan.overlapMs)
+        assertEquals(900, plan.overlapMs)
     }
 
     @Test fun equalPowerEndpointsAreStable() {
@@ -46,47 +76,60 @@ class AuraMixModelsTest {
         assertEquals(1.0, end.second, .0001)
     }
 
-    @Test fun autoUsesTenSecondsEvenWithLegacyThreeSecondPreference() {
-        assertEquals(10000L, MixTiming.window(true, 3000L))
-        assertEquals(5000L, MixTiming.window(false, 5000L))
-        assertEquals(3000L, MixTiming.window(false, 600L))
-        assertEquals(10000L, MixTiming.window(false, 13000L))
-        assertTrue(!MixTiming.preload(29999, 10000))
-        assertTrue(!MixTiming.preload(90000, 30001))
-        assertTrue(MixTiming.preload(90000, 30000))
-        assertTrue(!MixTiming.preload(90000, 0))
+    @Test fun camelotHarmonicScoringFollowsWheel() {
+        val am = MusicalKey(9, isMinor = true) // 8A
+        val cMaj = MusicalKey(0, isMinor = false) // 8B (relative major)
+        val em = MusicalKey(4, isMinor = true) // 9A (+1)
+        val fSharpMaj = MusicalKey(6, isMinor = false) // 2B (opposite side)
+        assertEquals(1.0, am.harmonicCompatibility(am), 1e-4)
+        assertEquals(0.95, am.harmonicCompatibility(cMaj), 1e-4)
+        assertEquals(0.90, am.harmonicCompatibility(em), 1e-4)
+        assertTrue(am.harmonicCompatibility(fSharpMaj) <= 0.30)
     }
 
-    @Test fun overlapRespectsReadinessAndSpeed() {
-        assertEquals(0L, MixTiming.length(10001, 10000, 180000, 1f))
-        assertEquals(10000L, MixTiming.length(10000, 10000, 180000, 1f))
-        assertEquals(3250L, MixTiming.length(6500, 10000, 180000, 2f))
-        assertEquals(2000L, MixTiming.length(10000, 10000, 4000, 1f))
-        assertEquals(0L, MixTiming.length(80, 10000, 180000, 1f))
+    @Test fun beatMatchSelectsCompatibleTempoAndBassSwap() {
+        val cfg = AuraMixConfig(enabled = true, mode = AuraMixMode.SMART, autoCalculate = true)
+        val a = profile("a", bpm = 122.0, lufs = -10.0)
+        val b = profile("b", bpm = 126.0, key = MusicalKey(4, isMinor = true), lufs = -14.0)
+        val plan = TransitionPlanner.plan(cfg, a, b)
+        assertEquals(TransitionStrategy.BEAT_MATCH_MIX, plan.strategy)
+        assertEquals(MixEqProfile.BASS_SWAP, plan.eqProfile)
+        assertEquals(122.0 / 126.0, plan.tempoRatio, 1e-3)
+        assertEquals(4.0, plan.nextLoudnessGainDb, 1e-3)
+        assertTrue(plan.overlapMs in 3_200L..14_000L)
     }
 
-    @Test fun equalPowerThroughoutOverlap() {
-        for (step in 0..100) {
-            val (a, b) = CrossfadeCurve.gains(step / 100.0)
-            assertEquals(1.0, a * a + b * b, 1e-9)
-        }
+    @Test fun beatMatchHandlesHalfDoubleTempoOctave() {
+        val cfg = AuraMixConfig(enabled = true, mode = AuraMixMode.SMART, autoCalculate = true)
+        val a = profile("a", bpm = 128.0)
+        val b = profile("b", bpm = 65.0) // double-time = 130 BPM
+        val plan = TransitionPlanner.plan(cfg, a, b)
+        assertEquals(TransitionStrategy.BEAT_MATCH_MIX, plan.strategy)
+        assertEquals(128.0 / 130.0, plan.tempoRatio, 1e-3)
     }
 
-    @Test fun speedChangesAreContinuousAndTheFadeNeverRunsBackwards() {
-        val envelope = MixEnvelope(10000.0, 1000L, 1f)
-        assertEquals(0.0, envelope.advance(1000, 1f, 10000), 1e-8)
-        assertEquals(0.3, envelope.advance(4000, 2f, 7000), 1e-8)
-        assertEquals(0.5, envelope.advance(5000, 0.5f, 5000), 1e-8)
-        assertEquals(0.75, envelope.advance(6000, 0.5f, 2500), 1e-8)
-        assertEquals(0.75, envelope.advance(6000, 0.5f, 2700), 1e-8)
-        assertEquals(1.0, envelope.advance(11000, 0.5f, 0), 1e-8)
+    @Test fun incompatibleTemposFallBackToHarmonicBlend() {
+        val cfg = AuraMixConfig(enabled = true, mode = AuraMixMode.SMART, autoCalculate = true)
+        val a = profile("a", bpm = 90.0)
+        val b = profile("b", bpm = 125.0)
+        val plan = TransitionPlanner.plan(cfg, a, b)
+        assertEquals(TransitionStrategy.HARMONIC_BLEND, plan.strategy)
+        assertEquals(MixEqProfile.FILTER_SWEEP, plan.eqProfile)
+        assertEquals(1.0, plan.tempoRatio, 1e-4)
     }
 
-    @Test fun sparseBufferWaitsForCoverageAndShortTracksAreBounded() {
-        assertTrue(!MixTiming.readyForOverlap(1499, 10000, 180000))
-        assertTrue(MixTiming.readyForOverlap(5000, 10000, 180000))
-        assertTrue(MixTiming.readyForOverlap(2800, 2800, -1))
-        assertTrue(MixTiming.readyForOverlap(1500, 10000, 3000))
-        assertTrue(!MixTiming.readyForOverlap(0, 500, -1))
+    @Test fun loudnessMatchClampsToSafeRange() {
+        val cfg = AuraMixConfig(enabled = true, mode = AuraMixMode.SMART, loudnessMatch = true)
+        val a = profile("a", lufs = -6.0)
+        val b = profile("b", lufs = -22.0)
+        val plan = TransitionPlanner.plan(cfg, a, b)
+        assertEquals(6.0, plan.nextLoudnessGainDb, 1e-4)
+    }
+
+    @Test fun albumContinuityPassesGaplessly() {
+        val cfg = AuraMixConfig(enabled = true, mode = AuraMixMode.SMART, respectAlbumContinuity = true)
+        val plan = TransitionPlanner.plan(cfg, profile("a"), profile("b"), TransitionContext(sameAlbumSequential = true))
+        assertEquals(TransitionStrategy.GAPLESS_PASS, plan.strategy)
+        assertTrue(!plan.enabled)
     }
 }

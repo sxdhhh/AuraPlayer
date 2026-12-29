@@ -8,25 +8,16 @@ import kotlinx.coroutines.*
 /** Intercepts transport commands from UI, notification and headsets through MediaSession.
  * Fade-out completes before pausing; resume starts the ramp only when audio is ready. */
 @UnstableApi
-class FadingPlayer(private val delegate: Player, private val store: EffectsStore, private val scope: CoroutineScope,
-    initialVolume: Float = delegate.volume,
-    private val beforePause: () -> Unit = {},
-) : ForwardingPlayer(delegate) {
+class FadingPlayer(private val delegate: Player, private val store: EffectsStore, private val scope: CoroutineScope) : ForwardingPlayer(delegate) {
     private var ramp: Job? = null
     private var requested = delegate.playWhenReady
     val isPlayRequested: Boolean get() = requested
-    private var userVolume = initialVolume
-    val isRamping: Boolean get() = ramp?.isActive == true
+    private var userVolume = delegate.volume
     private var fadingOut = false
-    private var retired = false
-    internal fun retire() {
-        retired = true
-        ramp?.cancel()
-    }
     init {
         delegate.addListener(object : Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!retired && !playWhenReady && !fadingOut) { requested = false; ramp?.cancel(); delegate.volume = userVolume }
+                if (!playWhenReady && !fadingOut) { requested = false; ramp?.cancel(); delegate.volume = userVolume }
             }
         })
     }
@@ -47,7 +38,6 @@ class FadingPlayer(private val delegate: Player, private val store: EffectsStore
             delegate.prepare()
         }
         if (requested == playWhenReady && (delegate.playWhenReady == playWhenReady || ramp?.isActive == true)) return
-        if (!playWhenReady) beforePause()
         requested = playWhenReady
         ramp?.cancel(); fadingOut = false
         val settings = store.state.value

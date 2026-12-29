@@ -7,9 +7,12 @@ import kotlinx.coroutines.flow.asStateFlow
 data class AuraMixConfig(
     val enabled: Boolean = false,
     val mode: AuraMixMode = AuraMixMode.SMART,
-    /** 交叉淡化时长：与 HyPlayer 一致，Clamp 3s..10s，默认 3s。 */
-    val durationMs: Long = 3_000L,
+    val durationMs: Long = 4_000L,
     val autoCalculate: Boolean = true,
+    val beatMatch: Boolean = true,
+    val eqTransition: Boolean = true,
+    val loudnessMatch: Boolean = true,
+    val respectAlbumContinuity: Boolean = true,
 )
 
 data class AuraMixVisualTransition(
@@ -20,32 +23,63 @@ data class AuraMixVisualTransition(
     val toTitle: String,
     val toArtist: String,
     val progress: Float,
+    val strategy: TransitionStrategy = TransitionStrategy.CROSSFADE,
+    val fromBpm: Double? = null,
+    val toBpm: Double? = null,
+    val beatMatched: Boolean = false,
+    val harmonicMatch: Boolean = false,
+)
+
+data class AuraMixUpcomingHint(
+    val strategy: TransitionStrategy,
+    val fromBpm: Double?,
+    val toBpm: Double?,
+    val reason: String,
 )
 
 class AuraMixSettings(context: Context) {
     private val prefs = context.getSharedPreferences("aura.mix.v1", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(load())
     val state = mutable.asStateFlow()
-    private val active = MutableStateFlow(false)
-    val mixing = active.asStateFlow()
-    internal fun setMixing(value: Boolean) { active.value = value }
+    private val visualMutable = MutableStateFlow<AuraMixVisualTransition?>(null)
+    val visual = visualMutable.asStateFlow()
+    private val upcomingMutable = MutableStateFlow<AuraMixUpcomingHint?>(null)
+    val upcoming = upcomingMutable.asStateFlow()
 
     fun update(change: (AuraMixConfig) -> AuraMixConfig) {
         val changed = change(mutable.value)
-        val next = changed.copy(
-            durationMs = changed.durationMs.coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS),
-        )
+        val next = changed.copy(durationMs = changed.durationMs.coerceIn(120L, 12_000L))
         mutable.value = next
-        prefs.edit().putBoolean("enabled", next.enabled).putString("mode", next.mode.name)
-            .putLong("duration", next.durationMs).putBoolean("auto", next.autoCalculate).apply()
+        prefs.edit()
+            .putBoolean("enabled", next.enabled)
+            .putString("mode", next.mode.name)
+            .putLong("duration", next.durationMs)
+            .putBoolean("auto", next.autoCalculate)
+            .putBoolean("beat_match", next.beatMatch)
+            .putBoolean("eq_transition", next.eqTransition)
+            .putBoolean("loudness_match", next.loudnessMatch)
+            .putBoolean("album_continuity", next.respectAlbumContinuity)
+            .apply()
     }
 
+    fun publishVisual(value: AuraMixVisualTransition?) {
+        visualMutable.value = value
+    }
+
+    fun publishUpcoming(value: AuraMixUpcomingHint?) {
+        upcomingMutable.value = value
+    }
 
     private fun load() = AuraMixConfig(
         enabled = prefs.getBoolean("enabled", false),
-        mode = runCatching { AuraMixMode.valueOf(prefs.getString("mode", AuraMixMode.SMART.name)!!) }.getOrDefault(AuraMixMode.SMART),
-        durationMs = prefs.getLong("duration", 3_000L)
-            .coerceIn(AuraMixTuning.MIN_FADE_MS, AuraMixTuning.MAX_FADE_MS),
+        mode = runCatching {
+            AuraMixMode.valueOf(prefs.getString("mode", AuraMixMode.SMART.name)!!)
+        }.getOrDefault(AuraMixMode.SMART),
+        durationMs = prefs.getLong("duration", 4_000L).coerceIn(120L, 12_000L),
         autoCalculate = prefs.getBoolean("auto", true),
+        beatMatch = prefs.getBoolean("beat_match", true),
+        eqTransition = prefs.getBoolean("eq_transition", true),
+        loudnessMatch = prefs.getBoolean("loudness_match", true),
+        respectAlbumContinuity = prefs.getBoolean("album_continuity", true),
     )
 }

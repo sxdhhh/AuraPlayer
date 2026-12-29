@@ -5,6 +5,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.*
 import btm.m.auraplayer.audio.usb.UsbExclusiveAudioSink
+import btm.m.auraplayer.auramix.AuraMixAudioEngine
 import btm.m.auraplayer.sing.AuraSingEngine
 
 /** Force decoding through the PCM path even on HDMI/Bluetooth offload capable routes. */
@@ -13,7 +14,7 @@ class EffectsRenderersFactory(
     context: Context,
     private val store: EffectsStore,
     private val auraSing: AuraSingEngine? = null,
-    private val isPrimary: () -> Boolean = { true },
+    private val auraMix: AuraMixAudioEngine? = null,
     private val onUsbSinkCreated: (UsbExclusiveAudioSink) -> Unit = {},
 ) : DefaultRenderersFactory(context) {
     init {
@@ -30,22 +31,24 @@ class EffectsRenderersFactory(
         val usbSink = UsbExclusiveAudioSink(
             delegate = PlaybackSpeedAudioSink(context),
             context = context,
-            isExclusiveEnabled = { isPrimary() && store.usbExclusiveEnabled },
+            isExclusiveEnabled = { store.usbExclusiveEnabled },
             bufferMsProvider = { store.usbBufferDurationMs },
             lockFixedFormatProvider = { store.usbLockFixedFormatEnabled },
             usbVolumeProvider = { store.usbVolumeLevel },
-            onStatusChanged = { if (isPrimary()) store.updateUsbStatus(it) },
+            onStatusChanged = { store.updateUsbStatus(it) },
         )
         onUsbSinkCreated(usbSink)
         return ProcessingAudioSink(
             sink = usbSink,
-            isPrimary = isPrimary,
             waveform = store.outputWaveform,
             auraSing = auraSing,
+            auraMix = auraMix,
             smartStyle = { store.activeSmartStyle },
             trackGeneration = { store.trackGeneration },
-            onSmartConfig = { if (isPrimary()) store.liveSmartConfig = it },
+            onSmartConfig = { store.liveSmartConfig = it },
             antiClipping = { store.antiClippingEnabled },
+            skipSilence = { store.skipSilenceEnabled },
+            monoDownmix = { store.nativeMonoDownmix },
         ) { store.realtimeConfig }
     }
 }
