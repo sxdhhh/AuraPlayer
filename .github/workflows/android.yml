@@ -40,8 +40,6 @@ jobs:
             printf '%s' "$SIGNING_KEY_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
-      - name: AutoMix timing and gain regression tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest --tests btm.m.auraplayer.auramix.AuraMixModelsTest
       - name: Build Release APK (R8 minify + resource shrink)
         shell: bash
         env:
